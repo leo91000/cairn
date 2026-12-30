@@ -215,7 +215,8 @@ for the same target would mix observations and is rejected, including when
 both members are checks and the projects are aliases of the same repository.
 
 A registered condition shows a digest of its initial baseline. Cairn keeps
-the full cursor privately until the deadline. Use the result of a fresh
+the full cursor privately until the deadline or conversation deletion, whichever
+comes first. Immediate results discard the private cursor. Use the result of a fresh
 snapshot to start another watch. A shared refresh can settle a pending
 mission when it confirms a selected transition before the deadline. The
 agent still needs the original grants and the normal admission checks.

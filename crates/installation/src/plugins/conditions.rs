@@ -865,6 +865,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                         .and_then(|chat| chat.requested_by);
                     let effective = crate::chats::github::effective_condition(
                         db,
+                        text(&run, "chatId"),
                         &owner.wakeup.as_ref().unwrap().id,
                         condition,
                     )?;
@@ -1001,7 +1002,13 @@ fn record_authorized(
         let Some(condition) = condition_of(wakeup, slot) else {
             continue;
         };
-        if &crate::chats::github::effective_condition(db, &wakeup.id, condition)? == captured {
+        if &crate::chats::github::effective_condition(
+            db,
+            text(&run, "chatId"),
+            &wakeup.id,
+            condition,
+        )? == captured
+        {
             current.push((owner, run, slot));
         }
     }

@@ -779,7 +779,9 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
 
     let wakeup_id = id();
     let cursors = match &mut request.condition {
-        Some(condition) => crate::chats::github::take_cursors(&wakeup_id, condition)?,
+        Some(condition) => {
+            crate::chats::github::take_cursors(text(&live_run, "chatId"), &wakeup_id, condition)?
+        }
         None => Vec::new(),
     };
 
@@ -880,8 +882,8 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
 
         // Seed even members beyond the initial batch. A waiting observation
         // below may immediately replace its seed with a newer cursor.
-        for (key, baseline) in cursors {
-            db.set(&key, &baseline, Some(deadline))?;
+        for (key, baseline) in &cursors {
+            db.set(key, baseline, Some(deadline))?;
         }
 
         let mut results = Vec::new();
@@ -931,6 +933,10 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             results.pop().flatten()
         };
         if let Some(mut observed) = observed {
+            // Immediate results never poll these seeds again.
+            for (key, _) in cursors {
+                db.delete(&key)?;
+            }
             label_immediate_jobs(&mut observed, &slots);
             owner.wakeup = None;
             owner.save(db)?;

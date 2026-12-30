@@ -2290,10 +2290,51 @@ async fn changed_protection_retracts_an_empty_required_set_before_group_dispatch
 }
 
 #[tokio::test]
+async fn immediate_and_replaced_waits_leave_no_private_cursors_after_deletion() {
+    let f = Fixture::new().await;
+    let mut node = pr_checks::follow_pr();
+    node["mergeable"] = "CONFLICTING".into();
+    f.github.state(&json!({"pr": node}));
+    let mut request = json!({
+        "type": "github_follow",
+        "projectId": f.project,
+        "kind": "pull",
+        "number": 7,
+    });
+    let snapshot = f.schedule(request.clone()).await;
+    request["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+    request["headSha"] = SHA.into();
+    request["events"] = json!(["conflicts"]);
+    assert_eq!(f.schedule(request.clone()).await["deferred"], false);
+    assert!(f.s.store.keys("github-cursor:").await.unwrap().is_empty());
+
+    for event in ["merged", "closed"] {
+        request["events"] = json!([event]);
+        assert_eq!(f.schedule(request.clone()).await["deferred"], true);
+    }
+    let prefix = format!("github-cursor:{}:", f.chat);
+    assert!(!f.s.store.keys(&prefix).await.unwrap().is_empty());
+    f.finish().await;
+    f.s.chat_delete(&f.chat, true).await.unwrap();
+    for prefix in [
+        "github-cursor:",
+        "github-link:",
+        "github-read:",
+        "github-due:",
+    ] {
+        assert!(f.s.store.keys(prefix).await.unwrap().is_empty(), "{prefix}");
+    }
+}
+
+#[tokio::test]
 async fn supersession_fences_initial_group_reads_even_without_a_visible_link() {
-    for hidden in [false, true] {
+    for (hidden, outage) in [(false, false), (true, false), (false, true)] {
         let f = Fixture::new().await;
         let mut node = pr_checks::follow_pr();
+        node["reviewDecision"] = "APPROVED".into();
+        node["latestOpinionatedReviews"]["nodes"] = json!([{
+            "id": "approval", "state": "APPROVED", "commit": { "oid": SHA },
+        }]);
         f.github.state(&json!({"pr":node}));
         let read = json!({"type":"github_follow","kind":"pull","number":7,"projectId":f.project});
         let initial = f.schedule(read.clone()).await;
@@ -2335,16 +2376,22 @@ async fn supersession_fences_initial_group_reads_even_without_a_visible_link() {
         )
         .await;
 
-        node["headRefOid"] = "2".repeat(40).into();
-        node["commits"]["nodes"][0]["commit"]["oid"] = "2".repeat(40).into();
-        f.github.state(&json!({"pr":node}));
-        let mut watch = read.clone();
-        watch["headSha"] = SHA.into();
-        watch["events"] = json!(["merged"]);
-        watch["baseline"] = initial["observation"]["pluginResult"]["baseline"].clone();
-        let newer = f.schedule(watch).await;
+        if outage {
+            f.github.state(&json!({"pr": node, "graphqlError": true}));
+            change(&f, "alice", item(&f, "refresh")).await;
+            poll_once(&f.s).await.unwrap();
+        } else {
+            node["headRefOid"] = "2".repeat(40).into();
+            node["commits"]["nodes"][0]["commit"]["oid"] = "2".repeat(40).into();
+            f.github.state(&json!({"pr":node}));
+            let mut watch = read.clone();
+            watch["headSha"] = SHA.into();
+            watch["events"] = json!(["merged"]);
+            watch["baseline"] = initial["observation"]["pluginResult"]["baseline"].clone();
+            let newer = f.schedule(watch).await;
+            assert_eq!(newer["observation"]["state"], "superseded");
+        }
         std::fs::write(&released, b"").unwrap();
-        assert_eq!(newer["observation"]["state"], "superseded");
         assert_eq!(pending.await.unwrap().unwrap_err().status, 409);
         let links = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
         if hidden {

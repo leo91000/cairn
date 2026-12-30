@@ -317,8 +317,16 @@ pub(crate) fn infer(db: &Db<'_>, run: &Value, member: &WaitCondition) -> Result<
 pub(crate) fn clear(db: &Db<'_>, chat: &str) -> Result<()> {
     db.delete(&binding_key(chat))?;
     db.delete(&staged_key(chat))?;
-    for (key, _) in db.keys(&format!("github-read:{chat}:"))? {
-        db.delete(&key)?;
+    // Include expired rows that have not yet been collected. Replaced
+    // wakeups and completed groups can still have private cursors.
+    for prefix in [
+        format!("github-read:{chat}:"),
+        format!("github-cursor:{chat}:"),
+    ] {
+        db.0.execute(
+            "DELETE FROM kv WHERE key>=?1 AND key<?2",
+            rusqlite::params![prefix, format!("{prefix}\u{10ffff}")],
+        )?;
     }
     for (key, link) in db.keys_as::<Link>(&format!("{LINKS}{chat}:"))? {
         link.unschedule(db, &key)?;
@@ -580,7 +588,7 @@ fn schedule(
     let wakeup_id = format!("{WAKE}{}", id());
     let deadline = time + seconds * 1000;
     let mut condition = waits::condition_from_wire(&request)?;
-    for (key, baseline) in take_cursors(&wakeup_id, &mut condition)? {
+    for (key, baseline) in take_cursors(&chat.id, &wakeup_id, &mut condition)? {
         db.set(&key, &baseline, Some(deadline))?;
     }
     let wakeup = ChatWakeup {
@@ -664,9 +672,9 @@ pub(crate) fn distinct_targets(db: &Db<'_>, run: &Value, group: &[WaitCondition]
     Ok(())
 }
 
-fn cursor_key(wakeup: &str, condition: &WaitCondition) -> Result<String> {
+fn cursor_key(chat: &str, wakeup: &str, condition: &WaitCondition) -> Result<String> {
     let digest = crate::auth::hex_digest(&serde_json::to_string(condition)?);
-    Ok(format!("github-cursor:{wakeup}:{digest}"))
+    Ok(format!("github-cursor:{chat}:{wakeup}:{digest}"))
 }
 
 /// Validate every follow request before the group can create links. Only
@@ -709,6 +717,7 @@ fn validate_follow(request: &Value) -> Result<()> {
 /// Wait conditions are copied into public history and group results. Keep only
 /// a stable digest there, and key each private cursor by that public condition.
 pub(crate) fn take_cursors(
+    chat: &str,
     wakeup: &str,
     condition: &mut WaitCondition,
 ) -> Result<Vec<(String, Value)>> {
@@ -729,7 +738,7 @@ pub(crate) fn take_cursors(
             baseline.sort_all_objects();
             let digest = crate::auth::hex_digest(&baseline.to_string());
             let cursor = std::mem::replace(baseline, digest.into());
-            cursors.push((cursor_key(wakeup, member)?, cursor));
+            cursors.push((cursor_key(chat, wakeup, member)?, cursor));
         }
     }
     Ok(cursors)
@@ -739,6 +748,7 @@ pub(crate) fn take_cursors(
 /// checks. Only the next poll sees the last confirmed intermediate state.
 pub(crate) fn effective_condition(
     db: &Db<'_>,
+    chat: &str,
     wakeup: &str,
     condition: &WaitCondition,
 ) -> Result<WaitCondition> {
@@ -746,7 +756,7 @@ pub(crate) fn effective_condition(
     if followed(condition)
         && let WaitCondition::Plugin { input, .. } = &mut effective
     {
-        if let Some(cursor) = db.kv(&cursor_key(wakeup, condition)?)? {
+        if let Some(cursor) = db.kv(&cursor_key(chat, wakeup, condition)?)? {
             input.0.insert("baseline".into(), cursor);
         } else if input.0.get("baseline").is_some_and(Value::is_string) {
             input.0.remove("baseline");
@@ -944,7 +954,7 @@ pub(crate) fn observe_wait(
         && observed.is_some_and(|o| o.result.is_none())
     {
         db.set(
-            &cursor_key(wakeup, condition)?,
+            &cursor_key(text(run, "chatId"), wakeup, condition)?,
             &snapshot.baseline,
             Some(deadline),
         )?;
@@ -1527,7 +1537,12 @@ fn shared_result(
     member: &WaitCondition,
     snapshot: &Value,
 ) -> Result<Option<Value>> {
-    let request = waits::condition_wire(&effective_condition(db, wakeup, member)?);
+    let request = waits::condition_wire(&effective_condition(
+        db,
+        &link.item.chat_id,
+        wakeup,
+        member,
+    )?);
     let Some(events) = request["events"].as_array() else {
         return Ok(None);
     };
@@ -1588,7 +1603,11 @@ fn shared_result(
     baseline["watching"] = json!(activated);
     let terminal = link.item.kind == "pull" && link.item.status != "open";
     if triggered.is_empty() && !terminal {
-        db.set(&cursor_key(wakeup, member)?, &baseline, Some(deadline))?;
+        db.set(
+            &cursor_key(&link.item.chat_id, wakeup, member)?,
+            &baseline,
+            Some(deadline),
+        )?;
         return Ok(None);
     }
     record_delivery(db, link, wakeup, &request, &baseline, &triggered)?;
@@ -2033,6 +2052,11 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 publish(&mut link, snapshot, source);
                 reconcile_refresh(db, &run, &mut link, Some(&raw), started_at)?;
             } else {
+                // A failed refresh also supersedes an older observation
+                // still waiting on another group member before registration.
+                if link.authorize(db, &run).is_ok() {
+                    record_read(db, &run, &link.item.repository, &request)?;
+                }
                 reconcile_refresh(db, &run, &mut link, None, started_at)?;
                 link.item.unavailable = true;
             }
