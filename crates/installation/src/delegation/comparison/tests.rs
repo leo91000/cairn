@@ -347,16 +347,19 @@ async fn answering_after_stop_admits_a_fresh_turn_without_releasing_the_queue() 
     let parent = &started["chatId"];
     let [a, b] = candidates(&started);
     f.s.chat_tick(&HashSet::new()).await.unwrap();
-    let question = |key: char| {
+    let question = |key: &str| {
         json!({
-            "id": key.to_string().repeat(64),
+            "id": key,
             "blocking": true,
             "fields": [{"id":"field","title":"Question"}],
         })
     };
     for (chat, status) in [(&a, RunStatus::Succeeded), (&b, RunStatus::Failed)] {
         finish(&f.s, chat, RunStatus::Succeeded, "").await;
-        f.s.question_receive(chat, question('a')).await.unwrap();
+        let question_id = crate::auth::hex_digest(chat);
+        f.s.question_receive(chat, question(&question_id))
+            .await
+            .unwrap();
         call(
             &f.s,
             "update_model_comparison",
@@ -367,7 +370,7 @@ async fn answering_after_stop_admits_a_fresh_turn_without_releasing_the_queue() 
         let answer = id();
         f.s.question_answer(
             chat,
-            &"a".repeat(64),
+            &question_id,
             json!({
                 "id": answer,
                 "answers": {"field":{"selected": [], "comment": "Continue"}},
@@ -380,7 +383,9 @@ async fn answering_after_stop_admits_a_fresh_turn_without_releasing_the_queue() 
         assert_eq!(run["chatExecution"]["messageId"], answer);
         finish(&f.s, chat, status, "").await;
     }
-    f.s.question_receive(&a, question('b')).await.unwrap();
+    f.s.question_receive(&a, question(&crate::auth::hex_digest(&id())))
+        .await
+        .unwrap();
 
     let view = read(&f.s, parent).await;
     assert_eq!(view["candidates"][0]["queuePaused"], true);
