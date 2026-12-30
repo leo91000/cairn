@@ -1060,6 +1060,7 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
                                         .into_response();
                                 }
                                 if first_ack_lost {
+                                    requested.cancel();
                                     return StatusCode::BAD_GATEWAY.into_response();
                                 }
                                 if save_during_quota {
@@ -1115,6 +1116,7 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
                                 tokio::time::sleep(delay).await;
                             }
                             if ack_lost {
+                                requested.cancel();
                                 return StatusCode::BAD_GATEWAY.into_response();
                             }
                             return Json(Event::Accepted { request_id }).into_response();
@@ -1370,14 +1372,30 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
         let watchdog = test_budget + acknowledgement_delay.unwrap_or_default();
         let mut window = ResumeWindow::default();
         let started = now();
-        let (result, writer) = tokio::time::timeout(watchdog, async {
+        let resume = async {
             tokio::join!(
                 execution.resume_environment(&mut workspace, json!({}), &mut launch, &mut window),
                 stop
             )
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{scenario:?} exceeded the {watchdog:?} test watchdog"));
+        };
+        let timed_out = async {
+            if ack_lost {
+                // Plan publication and the durable dispatch claim can block on disk.
+                // Bound dispatch by the hold, then time the reaction to the lost reply.
+                let until_expiry = Duration::from_millis((hold_expires - started).max(0) as u64);
+                tokio::time::timeout(until_expiry, requested.cancelled())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("{scenario:?} never reached the lost reply before hold expiry")
+                    });
+            }
+            tokio::time::sleep(watchdog).await;
+        };
+        let (result, writer) = tokio::select! {
+            biased;
+            result = resume => result,
+            () = timed_out => panic!("{scenario:?} exceeded the {watchdog:?} test watchdog"),
+        };
         let ended = now();
 
         drop(writer);
@@ -1486,6 +1504,10 @@ async fn check_retained_resume(scenarios: impl IntoIterator<Item = RetainedResum
                 assert_eq!(requests.load(Ordering::SeqCst), 1);
                 assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
             } else {
+                assert!(
+                    requested.is_cancelled(),
+                    "{scenario:?} did not reach the lost reply"
+                );
                 assert!(super::super::held::observation_transport_failed(&error));
                 assert_eq!(
                     requests.load(Ordering::SeqCst),
