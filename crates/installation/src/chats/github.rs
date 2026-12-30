@@ -462,12 +462,14 @@ fn reminder_changed(previous: &Value, current: &Value, item: &GithubLink, event:
     let open = item.status == "open";
     let new_head = previous["headSha"] != current["headSha"];
     let added = |field: &str, suffix: &str| {
+        let prior = if suffix == ":ACTION_REQUIRED" && previous["reportedActions"].is_array() {
+            &previous["reportedActions"]
+        } else {
+            &previous[field]
+        };
         current[field].as_array().into_iter().flatten().any(|id| {
             id.as_str().is_some_and(|id| id.ends_with(suffix))
-                && (new_head
-                    || !previous[field]
-                        .as_array()
-                        .is_some_and(|ids| ids.contains(id)))
+                && (new_head || !prior.as_array().is_some_and(|ids| ids.contains(id)))
         })
     };
     let transition = |field: &str| {
@@ -542,6 +544,40 @@ fn unconfirmed(item: &GithubLink, event: &str) -> bool {
     }
 }
 
+/// Seed the private cursor with only the blockers already delivered. A new
+/// blocker can disappear between scheduling and the first read. Its arrival
+/// must not reactivate an older blocker that never went away.
+fn prepare_rearm(baseline: &mut Value, reported: &BTreeMap<String, BTreeSet<String>>) {
+    baseline["watching"] = json!(reported.keys().collect::<Vec<_>>());
+    if let Some(ids) = reported.get("reviews")
+        && let Some(opinions) = baseline["opinions"].as_array_mut()
+    {
+        opinions.retain(|opinion| {
+            opinion
+                .as_str()
+                .is_some_and(|id| !id.ends_with(":CHANGES_REQUESTED") || ids.contains(id))
+        });
+    }
+
+    if let Some(ids) = reported.get("failures") {
+        baseline["failures"] = json!(ids);
+    }
+    if let Some(ids) = reported.get("approval_required") {
+        if baseline["review"] == "review_required" && !ids.contains("review_required") {
+            baseline["review"] = Value::Null;
+        }
+        // ACTION_REQUIRED is both a failure and an approval request. The
+        // two selections may have been delivered on different turns.
+        if blocker_ids(baseline, "approval_required") != *ids {
+            baseline["reportedActions"] = json!(
+                ids.iter()
+                    .filter(|id| id.ends_with(":ACTION_REQUIRED"))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
 fn schedule(
     db: &Db<'_>,
     link: &mut Link,
@@ -582,16 +618,7 @@ fn schedule(
         ));
     }
     let mut request = link.request();
-    // Suppress only the blockers already delivered for this exact state.
-    let delivered = link
-        .reported
-        .iter()
-        .filter_map(|(event, reported)| {
-            let current = blocker_ids(&link.baseline, event);
-            current.is_subset(reported).then_some(event)
-        })
-        .collect::<Vec<_>>();
-    request["baseline"]["watching"] = json!(delivered);
+    prepare_rearm(&mut request["baseline"], &link.reported);
     request["events"] = json!(events);
     if let Some(sha) = &item.head_sha {
         request["headSha"] = sha.clone().into();
@@ -1542,6 +1569,7 @@ impl Snapshot {
             .expect("checked GitHub baseline");
         fields.remove("startFailures");
         fields.remove("startApproval");
+        fields.remove("reportedActions");
     }
 }
 
@@ -1769,6 +1797,9 @@ fn shared_result(
     let mut observation: Snapshot = serde_json::from_value(snapshot.clone())?;
     observation.reconcile_cursor(previous);
     let mut baseline = observation.baseline;
+    if link.item.checks.as_deref() == Some("unknown") && previous["reportedActions"].is_array() {
+        baseline["reportedActions"] = previous["reportedActions"].clone();
+    }
     let mut activated = Vec::new();
     let mut triggered = Vec::new();
     let initial = initial_events(&link.item);

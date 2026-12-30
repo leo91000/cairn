@@ -218,9 +218,10 @@ local function pullState(result: any, pr: any, checks: any, previous: any, chang
         end
         if checks.needsAction then
             table.insert(blockers, "approval_required")
+            local reported = previous.reportedActions or previous.failures or {}
             for _, failure in checks.failures do
                 if string.match(failure, ":ACTION_REQUIRED$")
-                    and (previous.startApproval or not table.find(previous.failures or {}, failure)) then
+                    and (previous.startApproval or not table.find(reported, failure)) then
                     changes.approval_required = true
                 end
             end
@@ -234,6 +235,7 @@ local function pullState(result: any, pr: any, checks: any, previous: any, chang
         -- An unknown first read cannot consume activation for either check event.
         baseline.startFailures = previous.startFailures
         baseline.startApproval = previous.startApproval
+        baseline.reportedActions = previous.reportedActions
     end
 end
 

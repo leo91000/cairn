@@ -740,6 +740,105 @@ async fn stopping_the_agent_keeps_independent_personal_reads_available() {
     assert_eq!(f.tick().await["execution"]["status"], "cancelled");
 }
 
+fn mixed_blockers(second: bool) -> Value {
+    let mut node = pr_checks::follow_pr();
+    let mut a = pr_checks::check("A", "COMPLETED", Some("ACTION_REQUIRED"), true);
+    let outcome = if second { "ACTION_REQUIRED" } else { "SUCCESS" };
+    let mut b = pr_checks::check("B", "COMPLETED", Some(outcome), true);
+    a["id"] = "run-a".into();
+    b["id"] = "run-b".into();
+    node["commits"] = pr_checks::pr(&[a, b], &["A", "B"])["commits"].clone();
+
+    let mut reviews = vec![json!({
+        "id": "review-a", "state": "CHANGES_REQUESTED", "commit": { "oid": SHA },
+    })];
+    if second {
+        reviews.push(json!({
+            "id": "review-b", "state": "CHANGES_REQUESTED", "commit": { "oid": SHA },
+        }));
+    }
+    node["latestOpinionatedReviews"]["nodes"] = json!(reviews);
+    json!({"pr": node})
+}
+
+async fn rearm_with_new_blockers(f: &Fixture, events: &Value) {
+    f.finish().await;
+    f.github.state(&mixed_blockers(false));
+    change(f, "alice", item(f, "link")).await;
+    poll_once(&f.s).await.unwrap();
+    let mut request = wait(f).await;
+    request["events"] = events.clone();
+    change(f, "alice", request).await;
+    conditions::poll_once(&f.s).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let triggered = &ready["wakeup"]["observation"]["pluginResult"]["triggered"];
+    for event in events.as_array().unwrap() {
+        assert!(triggered.as_array().unwrap().contains(event), "{triggered}");
+    }
+    assert!(f.tick().await["wakeup"].is_null());
+    f.finish().await;
+
+    f.github.state(&mixed_blockers(true));
+    change(f, "alice", item(f, "refresh")).await;
+    poll_once(&f.s).await.unwrap();
+    let mut request = wait(f).await;
+    request["events"] = events.clone();
+    change(f, "alice", request).await;
+}
+
+#[tokio::test]
+async fn rearming_does_not_repeat_a_delivered_blocker_when_a_new_one_recovers() {
+    for shared in [false, true] {
+        let f = Fixture::new().await;
+        let events = json!(["failures", "approval_required", "reviews"]);
+        rearm_with_new_blockers(&f, &events).await;
+        f.github.state(&mixed_blockers(false));
+        if shared {
+            change(&f, "alice", item(&f, "refresh")).await;
+            poll_once(&f.s).await.unwrap();
+        } else {
+            conditions::poll_once(&f.s).await.unwrap();
+        }
+        let chat = f.s.chat_detail(&f.chat).await.unwrap();
+        assert!(chat["wakeup"].is_object());
+        assert!(chat["wakeup"]["observation"].is_null(), "{chat}");
+
+        f.github.state(&mixed_blockers(true));
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let triggered = &ready["wakeup"]["observation"]["pluginResult"]["triggered"];
+        for event in events.as_array().unwrap() {
+            assert!(triggered.as_array().unwrap().contains(event), "{triggered}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn rearming_approval_requests_keeps_their_own_check_identities_through_unknown_reads() {
+    for shared in [false, true] {
+        let f = Fixture::new().await;
+        rearm_with_new_blockers(&f, &json!(["approval_required"])).await;
+        let mut unknown = mixed_blockers(true);
+        unknown["rules"] = json!([{"type":"workflows"}]);
+        f.github.state(&unknown);
+        conditions::poll_once(&f.s).await.unwrap();
+        let pending = f.s.chat_detail(&f.chat).await.unwrap();
+        assert!(pending["wakeup"]["observation"].is_null());
+        f.github.state(&mixed_blockers(true));
+        if shared {
+            change(&f, "alice", item(&f, "refresh")).await;
+            poll_once(&f.s).await.unwrap();
+        } else {
+            f.due().await;
+            conditions::poll_once(&f.s).await.unwrap();
+        }
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let triggered = &ready["wakeup"]["observation"]["pluginResult"]["triggered"];
+        assert_eq!(triggered, &json!(["approval_required"]));
+    }
+}
+
 #[tokio::test]
 async fn a_refresh_with_partial_recovery_does_not_repeat_the_other_failures() {
     let f = Fixture::new().await;
