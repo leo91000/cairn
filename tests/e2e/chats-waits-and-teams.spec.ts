@@ -191,41 +191,21 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
 
 test('a paused queue still shows its accepted wait resume', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Finish the previous job')
-  const messageId = randomUUID()
   const wakeup = {
     id: randomUUID(),
-    messageId,
+    messageId: randomUUID(),
     seconds: 60,
     reason: 'Wait for the previous job',
     createdAt: Date.now() - 11 * 60_000,
     wakeAt: Date.now() - 10 * 60_000,
   }
-  workspace.service.store.put('chats', {
-    ...workspace.service.store.get('chats', chat.id),
-    wakeup,
+  workspace.service.seedPausedWait(chat.id, 'Finish the previous job', wakeup)
+  await expect.poll(() => workspace.api(`/api/chats/${chat.id}`)).toMatchObject({
     paused: true,
+    wakeup: { id: wakeup.id },
+    execution: { status: 'cancelled', chatExecution: { messageId: wakeup.messageId } },
+    waitResume: { state: 'stopping' },
   })
-  workspace.service.store.set(`wait-takeover:${chat.id}`, {
-    wakeupId: wakeup.id,
-    runId: chat.id,
-    turnId: messageId,
-    requestedAt: Date.now(),
-    observation: { state: 'completed', type: 'time', wakeAt: wakeup.wakeAt },
-  })
-  // The scheduler must see the paused queue and acceptance as soon as the turn stops.
-  workspace.service.store.updateRun(chat.id, {
-    status: 'cancelled',
-    finishedAt: Date.now(),
-    chatExecution: {
-      messageId,
-      text: 'Finish the previous job',
-      attachments: [],
-      recovery: false,
-    },
-  })
-  workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('stopping')
 
   await signIn(page, `/chats/${chat.id}`)
   const card = page.locator('.chat-wait')
