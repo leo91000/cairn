@@ -1367,11 +1367,17 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings,
             rebasing = index, sha
             continue
         if rebasing:
-            _, target = rebasing
+            begin, target = rebasing
             if step and step[1] == b"abort":
                 paths.setdefault(sha, BranchHistory(sha, {}))
                 rebasing = None
             elif step and step[1] == b"finish":
+                # An unchanged interactive todo can emit adjacent start
+                # and finish records at the original HEAD with no branch
+                # update. Keep its known history only if HEAD never moved.
+                if begin == index + 1 and log[begin + 1][0] == target == sha and sha in paths:
+                    rebasing = None
+                    continue
                 if merge_base(sha, target) != target:
                     raise Unavailable
                 topic = rebased_tip(action, target, sha, branches)

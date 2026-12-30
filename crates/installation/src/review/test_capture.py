@@ -1304,6 +1304,25 @@ class Capture(unittest.TestCase):
         self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
         self.assertIn("imports excluded", str(view["warnings"]))
 
+    def test_interactive_rebase_without_changes_keeps_verified_imports(self):
+        self.write("upstream.txt", "incoming\n")
+        self.commit("Imported work")
+        self.git("switch", "-c", "topic", self.root)
+        self.write("a.txt", "earlier\n")
+        self.commit("Previous work")
+        self.before()
+        self.git("rebase", "main")
+        self.write("b.txt", "new work\n")
+        tip = self.commit("Local work")
+        previous = self.after("progress")
+        self.assertEqual(["b.txt"], [f["path"] for f in previous["files"]])
+        self.env["GIT_SEQUENCE_EDITOR"] = "/bin/true"
+        self.git("rebase", "-i", "main")
+        self.assertEqual(tip, self.git("rev-parse", "HEAD"))
+        view = self.after()
+        self.assertEqual(previous["files"], view["files"])
+        self.assertEqual(previous["warnings"], view["warnings"])
+
     def test_two_fast_forwards_exclude_both_imports(self):
         first = self.prepare_two_imports()
         self.git("merge", "--ff-only", first)
