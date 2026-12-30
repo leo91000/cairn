@@ -1109,6 +1109,11 @@ pub(super) fn launch_turn(
     };
     db.delete(&format!("turn-returned:{run_id}"))?;
     db.delete(&format!("turn-settled:{run_id}"))?;
+    if chat.paused {
+        // A fresh answer may start a new turn through a paused queue. Stop
+        // still holds older answers, but no longer describes this attempt.
+        crate::delegation::comparison::mark_stop(db, chat_id, false)?;
+    }
     match &launched_by {
         Some(message) => {
             crate::conversation_writers::record_turn(db, &run_id, message)?;
