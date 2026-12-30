@@ -954,6 +954,46 @@ async fn withdrawing_a_failed_trial_prevents_replaying_the_frozen_prompt() {
 }
 
 #[tokio::test]
+async fn choosing_requires_a_current_node_grant_and_an_existing_project() {
+    let f = Fixture::new("local").await;
+    let mut profile = f.agent.clone();
+    profile["access"]["projects"] = Value::Null;
+    profile["revision"] = id().into();
+    f.s.store.put_agent_fixture(profile.clone()).await.unwrap();
+    let started = launch(&f).await;
+    let parent = &started["chatId"];
+    let [a, b] = candidates(&started);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    for chat in [&a, &b] {
+        finish(&f.s, chat, RunStatus::Succeeded, &report().to_string()).await;
+    }
+    let choose = || {
+        call(
+            &f.s,
+            "update_model_comparison",
+            json!({"chatId":parent, "candidateId":a, "action":"choose"}),
+        )
+    };
+    let mut unavailable = read(&f.s, parent).await;
+    for i in 0..2 {
+        assert_eq!(unavailable["candidates"][i]["canChoose"], true);
+        unavailable["candidates"][i]["canChoose"] = false.into();
+    }
+    let mut restricted = profile.clone();
+    restricted["access"]["nodes"] = json!([]);
+    restricted["revision"] = id().into();
+    f.s.store.put_agent_fixture(restricted).await.unwrap();
+    assert_eq!(choose().await.unwrap_err().status, 403);
+    assert_eq!(read(&f.s, parent).await, unavailable);
+
+    profile["revision"] = id().into();
+    f.s.store.put_agent_fixture(profile).await.unwrap();
+    f.s.delete_project(f.project.id, |_| Ok(())).await.unwrap();
+    assert_eq!(choose().await.unwrap_err().status, 404);
+    assert_eq!(read(&f.s, parent).await, unavailable);
+}
+
+#[tokio::test]
 async fn choosing_after_a_workspace_grant_reduction_keeps_both_candidates() {
     let f = Fixture::new("local").await;
     let started = launch(&f).await;

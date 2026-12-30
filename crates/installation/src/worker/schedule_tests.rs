@@ -1871,7 +1871,13 @@ async fn save_completed_checkpoint(store: &Store, run: &str) -> RunCheckpoint {
 async fn comparison_recovery_keeps_a_missing_reply_distinct_from_an_invalid_report() {
     for trial in [true, false] {
         let (_root, service, _, run, _) = fixture().await;
-        let saved = save_completed_checkpoint(&service.store, &run).await;
+        let saved = RunCheckpoint::from_value(json!({
+            "runnerId": "old-attempt",
+            "completed": true,
+            "terminalCode": 0,
+        }))
+        .unwrap();
+        saved.store(&service.store, &run).await.unwrap();
         service
             .store
             .transaction(move |db| {

@@ -218,7 +218,7 @@ pub(crate) fn restrict(run: &mut Value) {
     }
 }
 
-fn enabled(db: &Db<'_>, agent_id: &str, project_id: &str) -> Result<Value> {
+fn enabled(db: &Db<'_>, agent_id: &str, project_id: &str) -> Result<(Value, Project)> {
     let agent = required(db.agent_snapshot(agent_id)?, "Agent not found")?;
     let access = policy(&agent);
     if access["delegation"] != true || !crate::service::allowed(&access["projects"], project_id) {
@@ -226,7 +226,11 @@ fn enabled(db: &Db<'_>, agent_id: &str, project_id: &str) -> Result<Value> {
             "Comparison requires delegation and access to the project.",
         ));
     }
-    Ok(agent)
+    // A wildcard grant outlives a deleted project. As for an ordinary send,
+    // require both the project and a node grant before committing a choice.
+    crate::nodes::require_node(&agent)?;
+    let project = required(db.project(project_id)?, "Project not found")?;
+    Ok((agent, project))
 }
 
 fn message(candidate: &ComparisonCandidate, task: &str) -> Result<Value> {
@@ -758,9 +762,20 @@ fn result(
 
 fn view(db: &Db<'_>, id: &str) -> Result<ModelComparison> {
     let (parent, record) = load(db, id)?;
-    let candidates = (0..2)
+    let mut candidates = (0..2)
         .map(|i| result(db, &parent, &record, i))
         .collect::<Result<Vec<_>>>()?;
+    if candidates.iter().any(|c| c.can_choose || c.can_retry)
+        && let Err(error) = enabled(db, &parent.agent_id, &record.input.project_id.to_string())
+    {
+        if !matches!(error.status, 403 | 404) {
+            return Err(error);
+        }
+        for candidate in &mut candidates {
+            candidate.can_choose = false;
+            candidate.can_retry = false;
+        }
+    }
     let active = candidates.iter().any(|trial| {
         matches!(
             trial.state.as_str(),
@@ -833,17 +848,13 @@ async fn start(
             if let Some(parent) = replay(db, &request)? {
                 return Ok(Err(parent));
             }
-            let agent = enabled(
+            let (agent, project) = enabled(
                 db,
                 &request.agent_id.to_string(),
                 &request.project_id.to_string(),
             )?;
             native::authorize_origin(db, &agent, &caller)?;
             let engines = validate(db, &agent, &request.candidates)?;
-            let project = required(
-                db.project(&request.project_id.to_string())?,
-                "Project not found",
-            )?;
             Ok(Ok((agent, project, engines)))
         })
         .await?;
@@ -896,8 +907,8 @@ fn guard_source(
     let (agent, project, origin) = (agent.clone(), project.clone(), origin.clone());
     authority.with_guard(move |db| {
         let project_id = project.id.to_string();
-        let current = enabled(db, text(&agent, "id"), &project_id)?;
-        if current != agent || db.project(&project_id)?.as_ref() != Some(&project) {
+        let (current, source) = enabled(db, text(&agent, "id"), &project_id)?;
+        if current != agent || source != project {
             return Err(Error::conflict(
                 "Comparison settings changed. Preview the comparison again.",
             ));
@@ -920,17 +931,13 @@ async fn preview(
         .store
         .read(move |db| {
             check.check_local(db)?;
-            let agent = enabled(
+            let (agent, project) = enabled(
                 db,
                 &input.agent_id.to_string(),
                 &input.project_id.to_string(),
             )?;
             native::authorize_origin(db, &agent, &caller)?;
             let engines = validate(db, &agent, &input.candidates)?;
-            let project = required(
-                db.project(&input.project_id.to_string())?,
-                "Project not found",
-            )?;
             Ok((agent, project, engines))
         })
         .await?;
@@ -1040,7 +1047,7 @@ async fn update(
                             "Choose a finished candidate with a retained workspace.",
                         ));
                     }
-                    let agent =
+                    let (agent, _) =
                         enabled(db, &parent.agent_id, &record.input.project_id.to_string())?;
                     let run = required(db.run(&id)?, "Candidate run not found")?;
                     chats::require_workspace_access(&run, &agent)?;
