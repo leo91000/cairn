@@ -290,7 +290,13 @@ async fn both_mcp_tools_share_links_and_only_a_delegating_person_can_set_alerts(
 
 #[tokio::test]
 async fn revoking_a_member_drops_their_subscription_before_the_next_read() {
-    for action in ["link", "refresh", "remind", "wait"] {
+    for (action, move_head) in [
+        ("link", false),
+        ("refresh", false),
+        ("remind", false),
+        ("wait", true),
+        ("wait", false),
+    ] {
         let f = Fixture::new().await;
         common::relay_fixture::claimed(&f.s).await.unwrap();
         common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
@@ -316,12 +322,15 @@ async fn revoking_a_member_drops_their_subscription_before_the_next_read() {
         let response = common::send(&app, request).await;
         assert_eq!(response.status(), StatusCode::OK);
         if action == "wait" {
-            let mut node = pr_checks::follow_pr();
-            node["headRefOid"] = "2".repeat(40).into();
-            f.github.state(&json!({"pr":node}));
+            if move_head {
+                let mut node = pr_checks::follow_pr();
+                node["headRefOid"] = "2".repeat(40).into();
+                f.github.state(&json!({"pr":node}));
+            }
             conditions::poll_once(&f.s).await.unwrap();
             let ready = f.s.chat_detail(&f.chat).await.unwrap();
-            assert_eq!(ready["wakeup"]["observation"]["state"], "superseded");
+            let state = if move_head { "superseded" } else { "completed" };
+            assert_eq!(ready["wakeup"]["observation"]["state"], state);
         }
         let request = common::request(
             "DELETE",
@@ -339,6 +348,18 @@ async fn revoking_a_member_drops_their_subscription_before_the_next_read() {
         let count = f.calls().len();
         poll_once(&f.s).await.unwrap();
         assert_eq!(f.calls().len(), count);
+        if action == "wait" && !move_head {
+            // The first observation never reached an agent. The owner must
+            // still be able to receive this unchanged conflict.
+            assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
+            change(&f, "fixture-owner", wait(&f).await).await;
+            conditions::poll_once(&f.s).await.unwrap();
+            let ready = f.s.chat_detail(&f.chat).await.unwrap();
+            assert_eq!(
+                ready["wakeup"]["observation"]["pluginResult"]["triggered"],
+                json!(["conflicts"])
+            );
+        }
         common::relay_fixture::allow_member(&f.s, "member", MAIN_AGENT_ID).await;
         assert_eq!(
             list(&f.s, "member", "alertsOnly=true").await["links"],

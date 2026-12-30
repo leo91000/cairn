@@ -49,6 +49,9 @@ struct Link {
     refreshing: bool,
     // Independent of the latest summary and any person's reminder cursor.
     reported: BTreeMap<String, BTreeSet<String>>,
+    // Belongs to wakeup. Cancellation or replacement discards these identities.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ready_reports: BTreeMap<String, BTreeSet<String>>,
 }
 
 fn key(chat: &str, project: &str, kind: &str, number: i32) -> String {
@@ -287,6 +290,7 @@ fn new_link(
         pending: BTreeSet::from([member.unwrap_or_default().to_owned()]),
         refreshing: false,
         reported: BTreeMap::new(),
+        ready_reports: BTreeMap::new(),
     })
 }
 
@@ -406,6 +410,7 @@ fn revoke_if_unauthorized(db: &Db<'_>, key: &str, link: &mut Link, account: &str
             chat.wakeup = None;
             db.save_conversation(&chat)?;
         }
+        link.ready_reports.clear();
         link.wakeup = None;
         link.waiting_member = None;
     }
@@ -657,6 +662,7 @@ fn schedule(
         ));
     }
     conversation_writers::record_entry(db, &chat.id, &EntryWriter::of(origin))?;
+    link.ready_reports.clear();
     link.wakeup = Some(wakeup.id.clone());
     chat.updated_at = time;
     db.save_conversation(&chat)?;
@@ -1220,7 +1226,7 @@ pub(crate) fn observe_wait(
             for event in triggered.iter().filter_map(Value::as_str) {
                 let ids = blocker_ids(&link.baseline, event);
                 if !ids.is_empty() {
-                    link.reported.insert(event.to_owned(), ids);
+                    link.ready_reports.insert(event.to_owned(), ids);
                 }
             }
         }
@@ -1614,13 +1620,15 @@ fn publish(link: &mut Link, snapshot: Snapshot, source: ObservationSource) {
     item.observed_at = Some(now());
     item.unavailable = false;
     let previous = std::mem::replace(&mut link.baseline, snapshot.baseline);
-    link.reported.retain(|event, delivered| {
-        // Partial recovery removes resolved identities, not the remaining
-        // failures. A later recurrence can be delivered again.
-        let current = blocker_ids(&link.baseline, event);
-        delivered.retain(|id| current.contains(id));
-        !new_head && !delivered.is_empty()
-    });
+    for reports in [&mut link.reported, &mut link.ready_reports] {
+        reports.retain(|event, delivered| {
+            // Partial recovery removes resolved identities, not the remaining
+            // failures. A later recurrence can be delivered again.
+            let current = blocker_ids(&link.baseline, event);
+            delivered.retain(|id| current.contains(id));
+            !new_head && !delivered.is_empty()
+        });
+    }
     link.source = Some(source);
     prune_alerts(link, new_head);
     let item = &link.item;
@@ -1700,7 +1708,36 @@ pub(crate) fn revise_frozen(wakeup: &ChatWakeup, frozen: &mut cairn_contracts::W
     }
 }
 
-fn record_delivery(
+/// A ready observation can still be cancelled, replaced or lose its member
+/// before dispatch. Suppression starts only after the matching turn succeeds.
+pub(crate) fn complete_delivery(db: &Db<'_>, run: &Value) -> Result<()> {
+    let Some(wakeup) = run["waitInputId"]
+        .as_str()
+        .filter(|id| id.starts_with(WAKE))
+    else {
+        return Ok(());
+    };
+    if waits::execution_id(run) != wakeup {
+        return Ok(());
+    }
+    let chat = text(run, "chatId");
+    for (key, mut link) in db.keys_as::<Link>(&format!("{LINKS}{chat}:"))? {
+        if link.wakeup.as_deref() != Some(wakeup) || link.ready_reports.is_empty() {
+            continue;
+        }
+        let ready = std::mem::take(&mut link.ready_reports);
+        if continuation::wait_input(db, run)?
+            .is_some_and(|input| input["observation"]["state"] == "completed")
+        {
+            link.reported.extend(ready);
+        }
+        db.set_as(&key, &link, None)?;
+        break;
+    }
+    Ok(())
+}
+
+fn stage_delivery(
     db: &Db<'_>,
     link: &mut Link,
     wakeup: &str,
@@ -1713,7 +1750,7 @@ fn record_delivery(
             for event in triggered {
                 let ids = blocker_ids(baseline, event);
                 if !ids.is_empty() {
-                    target.reported.insert((*event).to_owned(), ids);
+                    target.ready_reports.insert((*event).to_owned(), ids);
                 }
             }
         };
@@ -1849,7 +1886,7 @@ fn shared_result(
         )?;
         return Ok(None);
     }
-    record_delivery(db, link, wakeup, &request, &baseline, &triggered)?;
+    stage_delivery(db, link, wakeup, &request, &baseline, &triggered)?;
     let mut result = snapshot.clone();
     result["state"] = if terminal { "closed" } else { "completed" }.into();
     result["triggered"] = json!(triggered);
@@ -2210,8 +2247,12 @@ fn reconcile_refresh(
                 "title": format!("PR #{} changed before resumption", snapshot.number),
                 "detail": snapshot.blocking.join(", "),
             });
-            if !triggered.is_empty() {
-                record_delivery(
+            // After launch, a refresh can update the link but cannot add
+            // another blocker to the prompt that the agent already received.
+            if !triggered.is_empty()
+                && (!staged || !RunCheckpoint::wait_launch_claimed_in(db, run)?)
+            {
+                stage_delivery(
                     db,
                     link,
                     &wakeup.id,

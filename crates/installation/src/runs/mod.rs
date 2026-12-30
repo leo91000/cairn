@@ -619,13 +619,16 @@ impl Db<'_> {
                     // Its environment could not be put away: it did not succeed after all.
                     failed && previous_state.status == RunStatus::Succeeded
                 };
+                let completed = if ended && state.status == RunStatus::Succeeded {
+                    db.run(chat_id)?
+                } else {
+                    None
+                };
+                if let Some(run) = &completed {
+                    crate::chats::github::complete_delivery(db, run)?;
+                }
                 // A compaction is not a reply: the last one may already have been announced.
-                if ended
-                    && !(state.status == RunStatus::Succeeded
-                        && db
-                            .run(chat_id)?
-                            .is_some_and(|run| crate::chats::is_compaction(&run)))
-                {
+                if ended && !completed.as_ref().is_some_and(crate::chats::is_compaction) {
                     // Before the notification: a goal that continues is not a finished reply.
                     if state.status == RunStatus::Succeeded {
                         crate::chats::goals::advance(db, chat_id)?;
