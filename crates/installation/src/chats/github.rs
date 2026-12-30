@@ -1895,27 +1895,9 @@ fn reconcile_refresh(
                 "detail": head.chars().take(7).collect::<String>(),
             });
         }
-        let observation = if checks_only(member) {
-            // A follow grant cannot publish plugin data as a pr_checks
-            // observation. Withdraw the contradicted evidence only.
-            let superseded = result["state"] == "superseded";
-            cairn_contracts::WaitObservation {
-                state: if superseded { "superseded" } else { "unavailable" }.into(),
-                display: superseded.then(|| cairn_contracts::WaitResultDisplay {
-                    tone: "warning".into(),
-                    title: "PR head changed".into(),
-                    detail: "Check the latest commit before continuing.".into(),
-                }),
-                message: Some("A later GitHub read invalidated the check result. Verify the current head and checks before acting.".into()),
-                ..Default::default()
-            }
-        } else {
-            // The first follow read of an inferred checks link can fail
-            // before a source exists. Withdrawal above publishes no plugin
-            // data. Publishing a follow observation still requires its source.
-            let Some(source) = &link.source else {
-                continue;
-            };
+        let observation = if let Some(source) = &link.source
+            && followed(member)
+        {
             let observation = waits::observed_from_wire(&result)?;
             let source = if request["projectId"] == link.item.project_id {
                 source.clone()
@@ -1932,6 +1914,21 @@ fn reconcile_refresh(
             };
             waits::record_observation_source(db, run, &wakeup.id, member, &observed)?;
             observation
+        } else {
+            // A failed first read can withdraw a result even if the linked
+            // item was removed and added back. Publish no plugin data without
+            // a source or under a different condition's grant.
+            let superseded = result["state"] == "superseded";
+            cairn_contracts::WaitObservation {
+                state: if superseded { "superseded" } else { "unavailable" }.into(),
+                display: superseded.then(|| cairn_contracts::WaitResultDisplay {
+                    tone: "warning".into(),
+                    title: "PR head changed".into(),
+                    detail: "Check the latest commit before continuing.".into(),
+                }),
+                message: Some("A later GitHub read invalidated the earlier result. Verify the current head and status before acting.".into()),
+                ..Default::default()
+            }
         };
         *slot = WaitMemberProgress {
             observation: Some(observation.clone()),

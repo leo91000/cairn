@@ -1325,6 +1325,47 @@ async fn a_snapshot_in_an_all_group_keeps_its_observed_head_until_dispatch() {
     assert!(members[1]["result"].is_object());
 }
 
+#[tokio::test]
+async fn relinking_during_an_outage_withdraws_an_earlier_workspace_approval() {
+    let f = Fixture::new().await;
+    let task = f.target().await;
+    let mut node = pr_checks::follow_pr();
+    node["reviewDecision"] = "APPROVED".into();
+    node["latestOpinionatedReviews"]["nodes"] = json!([{
+        "id": "approval", "state": "APPROVED", "commit": { "oid": SHA },
+    }]);
+    f.github.state(&json!({"pr": node}));
+    let read = json!({
+        "type": "github_follow",
+        "kind": "pull",
+        "projectId": f.project,
+        "number": 7,
+    });
+    let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+    let group = f.group("all", vec![read, finished]).await.unwrap();
+    let initial = &group["wakeup"]["members"][0]["observation"];
+    assert_eq!(initial["pluginResult"]["review"], "approved");
+    f.finish().await;
+
+    change(&f, "alice", item(&f, "unlink")).await;
+    f.github.state(&json!({"pr": node, "graphqlError": true}));
+    change(&f, "alice", item(&f, "link")).await;
+    poll_once(&f.s).await.unwrap();
+
+    f.set_status(&task, "succeeded").await;
+    wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let members = &ready["wakeup"]["observation"]["members"];
+    assert_eq!(members[0]["result"]["state"], "unavailable", "{members}");
+    assert!(members[0]["result"]["pluginResult"].is_null());
+    assert!(members[1]["result"].is_object());
+
+    assert!(f.tick().await["wakeup"].is_null());
+    let resumed = f.resumed_observation().await;
+    assert!(resumed.contains("unavailable"), "{resumed}");
+    assert!(!resumed.contains("approved"), "{resumed}");
+}
+
 async fn paused_group_after_approval_withdrawal() -> (Fixture, Value) {
     let f = Fixture::new().await;
     let first = f.target().await;
