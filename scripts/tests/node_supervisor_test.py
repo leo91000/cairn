@@ -49,6 +49,36 @@ def load_host():
 
 
 class Supervisor(unittest.TestCase):
+    def test_node_daemon_mounts_only_a_complete_operator_decoder_read_only(self):
+        host = load_host()
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {}, clear=True):
+            root = Path(temporary)
+            (root / 'data/node').mkdir(parents=True)
+            (root / 'data/node/identity.json').write_text(json.dumps({'nodeId': 'fixture-node'}))
+            program, model = root / 'decoder', root / 'model'
+            program.touch(mode=0o700)
+            self.assertEqual(host.dictation_arguments(), [])
+            os.environ['CAIRN_WHISPER_CLI'] = str(program)
+            os.environ['CAIRN_WHISPER_MODEL'] = str(model)
+            self.assertEqual(host.dictation_arguments(), [])
+            model.touch()
+            program.chmod(0o600)
+            self.assertEqual(host.dictation_arguments(), [])
+            program.chmod(0o700)
+            with patch.object(host, 'ROOT', root), patch.object(host, 'remove'), patch.object(host, 'require_vm_io'), patch.object(host, 'command') as command:
+                host.launch(NEW)
+            launch = command.call_args_list[0].args[0]
+            self.assertEqual(launch.count('--mount'), 2)
+            for name, source, target in [('CLI', program, 'whisper-cli'), ('MODEL', model, 'model.bin')]:
+                destination = '/opt/cairn-whisper/' + target
+                self.assertIn(f'type=bind,src={source},dst={destination},readonly', launch)
+                self.assertIn(f'CAIRN_WHISPER_{name}={destination}', launch)
+            for path in [root, root / 'a,b', root / 'a"b', Path('relative')]:
+                if path.is_absolute() and path != root:
+                    path.touch()
+                os.environ['CAIRN_WHISPER_MODEL'] = str(path)
+                self.assertEqual(host.dictation_arguments(), [])
+
     def test_ready_pool_options_survive_launch(self):
         host = load_host()
         self.assertEqual(host.vm_arguments({'readyVmPool': False}), ['-e', 'CAIRN_READY_VM_POOL=false'])

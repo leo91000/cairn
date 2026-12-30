@@ -157,19 +157,39 @@ def vm_arguments(config):
     return arguments
 
 
+def dictation_arguments():
+    # Only the operator can opt in through the supervisor service environment.
+    arguments = []
+    for name, target in [('CAIRN_WHISPER_CLI', '/opt/cairn-whisper/whisper-cli'),
+                         ('CAIRN_WHISPER_MODEL', '/opt/cairn-whisper/model.bin')]:
+        source = os.environ.get(name, '')
+        # Mount individual files. Reject Docker --mount CSV syntax in host paths.
+        path = Path(source)
+        if not path.is_absolute() or any(char in source for char in ',"\r\n'):
+            return []
+        try:
+            if not path.is_file() or (name == 'CAIRN_WHISPER_CLI' and not os.access(path, os.X_OK)):
+                return []
+        except OSError:
+            return []
+        arguments += ['--mount', f'type=bind,src={source},dst={target},readonly', '-e', f'{name}={target}']
+    return arguments
+
+
 def launch(image):
     if not IMAGE.fullmatch(image):
         raise ValueError('Invalid immutable image')
     config_path = ROOT / 'config.json'
     config = json.loads(config_path.read_text()) if config_path.exists() else {}
     vm_options = vm_arguments(config)
+    dictation = dictation_arguments()
     require_vm_io()
     remove()
     command(['docker', 'run', '-d', '--name', NAME, '--init', '--user', '0:0', '--read-only',
              '--health-cmd', '/usr/local/bin/node -e ' + shlex.quote(HEALTH_CHECK),
              '--restart=unless-stopped', '--label', 'dev.cairn.node.owner=' + json.loads((ROOT / 'data/node/identity.json').read_text())['nodeId'], '--cap-drop=ALL', *['--cap-add=' + cap for cap in ('SYS_ADMIN', 'SYS_PTRACE', 'SYS_NICE', 'NET_ADMIN', 'SYS_CHROOT', 'SETUID', 'SETGID', 'MKNOD', 'CHOWN', 'FOWNER', 'KILL', 'DAC_OVERRIDE')],
              '--security-opt=apparmor:unconfined', '--security-opt=seccomp:unconfined',
-             '--device=/dev/kvm', '--device=/dev/net/tun', *vm_options, '--sysctl=net.ipv4.ip_forward=1',
+             '--device=/dev/kvm', '--device=/dev/net/tun', *vm_options, *dictation, '--sysctl=net.ipv4.ip_forward=1',
              '--sysctl=net.ipv6.conf.all.disable_ipv6=1', '--tmpfs=/run', '--tmpfs=/tmp',
              '-v', f'{ROOT}/data:/data', '-v', f'{ROOT}/state:/runner-state',
              '-e', 'DATA_DIR=/data', '-e', 'RUNNER_STATE_DIR=/runner-state',

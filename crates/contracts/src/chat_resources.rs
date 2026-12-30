@@ -148,14 +148,16 @@ pub enum LiveSessionAction {
     Input,
 }
 
+// Discarding misplaced redaction instructions would turn an annotation into a fresh frame.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManageLiveSessionInput {
     pub chat_id: ConversationId,
     pub action: LiveSessionAction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(pattern("^[a-f0-9]{32}$"))]
     pub id: Option<String>,
+    /// For frame, omit for a fresh image or supply {reference,marks} to flatten 1–32 marks on a historical image. Marks have action box, redact or crop and x,y,width,height as fractions of the original image. Browser input supports viewport (size phone, tablet or desktop).
     /// Set action to tap (x,y), swipe (x,y,endX,endY), key (key) or text (text). Browsers support navigate (url). Android also supports dark (enabled), rotate (rotation 0–3), resolution (size 720x1280, 1080x1920 or reset) and location (lat,lon).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<Map<String, Value>>,
@@ -166,4 +168,53 @@ pub struct ManageLiveSessionInput {
 pub struct ManageLiveSessionOutput {
     #[serde(flatten)]
     pub answer: Map<String, Value>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum DictationAction {
+    Status,
+    Transcribe,
+    Cancel,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DictationInput {
+    pub chat_id: ConversationId,
+    pub action: DictationAction,
+    /// Fresh UUID for transcribe. Repeat it with cancel to stop this clip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<uuid::Uuid>,
+    /// Required for transcribe. Select an id returned by status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    /// Confirm explicit permission to send these samples to that node.
+    #[serde(default)]
+    pub consent: bool,
+    /// Base64 of raw signed little-endian 16-bit mono PCM, 16 kHz, at most 30 seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 1280000))]
+    pub audio: Option<String>,
+    /// Optional project-specific aliases and replacements for a separate, editable suggestion.
+    #[serde(default)]
+    pub vocabulary: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct DictationNode {
+    pub id: NodeId,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+pub struct DictationOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<DictationNode>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
 }

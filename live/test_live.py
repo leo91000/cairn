@@ -14,16 +14,18 @@ import tempfile
 import unittest
 from fractions import Fraction
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import aiohttp
 import av
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from browser import Browser
-from display import decode
+from display import agent_jpeg, decode, element_boxes
 from gateway import COOKIE, Gateway
 from playwright.async_api import Error as BrowserError
+from playwright.async_api import TimeoutError as BrowserTimeout
 from playwright.async_api import async_playwright
 from sessions import token
 
@@ -160,6 +162,10 @@ class Live(unittest.IsolatedAsyncioTestCase):
                     while not self.session.ready:
                         await asyncio.sleep(0.01)
                 frame = await self.call("frame")
+                # Account for the maximum geometry payload from a busy page.
+                frame["elements"] = [
+                    {"x": 0.123456, "y": 0.000033, "width": 0.234567, "height": 0.334567}
+                ] * 160
                 envelope = {
                     "content": [{"type": "text", "text": json.dumps(frame)}],
                     "structuredContent": {"result": frame},
@@ -168,6 +174,14 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 decoded = decode(base64.b64decode(frame["jpeg"]))
                 self.assertEqual((decoded.width, decoded.height), (image.width, image.height))
                 await self.call("stop")
+
+    def test_worker_geometry_is_bounded_and_never_relays_dom_fields(self):
+        bounds = {"x": 0.1, "y": 0, "width": 0.25, "height": 0.5}
+        untrusted = {**bounds, "value": "private", "href": "private", "selector": "private"}
+        self.assertEqual(element_boxes([untrusted] * 200), [bounds] * 160)
+        for value in (True, "private", float("nan"), -1, 2):
+            with self.assertRaises(ValueError):
+                element_boxes([{**bounds, "x": value}])
 
     async def emulator_viewer(self):
         worker = await self.start("android")
@@ -196,6 +210,115 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 await viewer.evaluate("document.documentElement.scrollWidth"), width
             )
         await self.call("stop")
+
+    async def test_cancelled_browser_input_cannot_outlive_a_control_handoff(self):
+        await self.start("browser")
+        started = asyncio.Event()
+        driver = asyncio.get_running_loop().create_future()
+
+        async def dispatch(event):
+            started.set()
+            await asyncio.shield(driver)
+
+        with patch.object(self.session.browser, "dispatch", side_effect=dispatch):
+            async with asyncio.timeout(5):
+                command = asyncio.create_task(self.session.agent_frame({"action": "key", "key": "Enter"}))
+                await started.wait()
+                human = asyncio.create_task(self.session.take("human"))
+                command.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await command
+                with self.assertRaises(web.HTTPConflict):
+                    await human
+                self.assertFalse(driver.done())
+                driver.set_result(None)
+                self.assertFalse(self.session.active())
+
+    async def check_navigation_timeout(self, browser, expected_error):
+        # Hold the response before commit, then queue a takeover while
+        # Playwright is still waiting for the navigation.
+        intercepted = asyncio.Event()
+        release = asyncio.Event()
+        url = "https://delayed.test/"
+
+        async def delayed(route):
+            intercepted.set()
+            await release.wait()
+            with contextlib.suppress(BrowserError):
+                await route.fulfill(status=200, body="Late page")
+
+        browser.page.set_default_navigation_timeout(1000)
+        await browser.page.route(url, delayed)
+        command = asyncio.create_task(self.session.agent_frame({"action": "navigate", "url": url}))
+        try:
+            async with asyncio.timeout(10):
+                await intercepted.wait()
+                with self.assertRaises(web.HTTPConflict):
+                    await self.session.take("human")
+                with self.assertRaises(expected_error):
+                    await command
+                self.assertFalse(self.session.active())
+                self.assertIsNone(self.session.controller)
+        finally:
+            release.set()
+            command.cancel()
+            await asyncio.gather(command, return_exceptions=True)
+
+    async def test_private_navigation_timeout_blocks_takeover(self):
+        await self.start("browser")
+        await self.check_navigation_timeout(self.session.browser, BrowserTimeout)
+
+    async def test_node_navigation_timeout_blocks_takeover(self):
+        socket = await self.start("nodeBrowser")
+        browser = Browser(allow_local=True)
+        worker = asyncio.create_task(connect.node_browser(socket, lambda **kwargs: browser))
+        try:
+            async with asyncio.timeout(12):
+                while not self.session.ready:
+                    await asyncio.sleep(0.02)
+            await self.check_navigation_timeout(browser, web.HTTPGatewayTimeout)
+            async with asyncio.timeout(5):
+                await worker
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_legacy_node_navigation_failure_is_ambiguous(self):
+        worker = await self.start("nodeBrowser")
+        self.session.frame = b"ready"
+        event = {"action": "key", "key": "Back"}
+        command = asyncio.create_task(self.session.agent_frame(event))
+        sent = await worker.receive_json(timeout=4)
+        await worker.send_json({"reference": sent["reference"], "failed": True})
+        with self.assertRaises(web.HTTPGatewayTimeout):
+            await command
+        with self.assertRaises(web.HTTPConflict):
+            await self.session.take("human")
+
+    async def test_cancelled_worker_input_cannot_outlive_a_control_handoff(self):
+        for kind in ("android", "nodeBrowser"):
+            worker = await self.start(kind)
+            self.session.frame = b"ready"
+            command = asyncio.create_task(self.session.agent_frame({"action": "key", "key": "Enter"}))
+            await worker.receive_json(timeout=4)
+            human = asyncio.create_task(self.session.take("human"))
+            command.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await command
+            with self.assertRaises(web.HTTPConflict):
+                await human
+            self.assertFalse(self.session.active())
+
+    async def test_worker_timeout_retires_session_before_takeover(self):
+        worker = await self.start("nodeBrowser")
+        self.session.frame = b"ready"
+        self.session.supports_elements = True
+        command = asyncio.create_task(self.session.agent_frame({"action": "viewport", "size": "tablet"}))
+        await worker.receive_json(timeout=4)
+        with self.assertRaises(web.HTTPGatewayTimeout):
+            await command
+        with self.assertRaises(web.HTTPConflict):
+            await self.session.take("human")
 
     async def test_emulator_controls_send_explicit_values(self):
         worker, viewer = await self.emulator_viewer()
@@ -242,6 +365,8 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.call("list", scope=other))["sessions"], [])
         for action in ("renew", "stop", "revoke", "input", "frame", "open", "share"):
             await self.call(action, 404, scope=other, human=True)
+        await self.call("frame", 404, scope=other, marks=[], reference="expired")
+        await self.call("input", 404, scope=other, event={"marks": []})
         self.assertEqual(len((await self.call("list"))["sessions"]), 1)
         await self.call("renew")
         self.session.renew_by = 0
@@ -272,7 +397,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
     async def test_browser_on_the_node_can_reach_its_local_project(self):
         async def form(request):
-            return web.Response(text="<input>", content_type="text/html")
+            return web.Response(text='<input value="private">', content_type="text/html")
 
         app = web.Application()
         app.router.add_get("/", form)
@@ -287,8 +412,18 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 url = str(target.make_url("/"))
                 await self.call("input", event={"action": "navigate", "url": url})
                 self.assertEqual(self.session.node_address, url)
+                await self.call("input", 400, event={"action": "navigate", "url": "invalid"})
                 await self.call("input", 400, event={"action": "key", "key": "Delete"})
-                self.assertIn("jpeg", await self.call("frame"))
+                for size, dimensions in (
+                    ("phone", (390, 844)),
+                    ("tablet", (768, 1024)),
+                    ("desktop", (1280, 800)),
+                ):
+                    result = await self.call("input", event={"action": "viewport", "size": size})
+                    image = decode(base64.b64decode(result["jpeg"]))
+                    self.assertEqual((image.width, image.height), dimensions)
+                    self.assertEqual(result["elements"], (await self.call("frame"))["elements"])
+                    self.assertNotIn("private", json.dumps(result))
                 await self.call("stop")
                 await worker
         finally:
@@ -303,6 +438,30 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 await self.call("open", 409, human=True, ticket=token())
             finally:
                 await worker.close()
+
+    async def test_only_the_first_frame_waits_for_the_chromium_surface(self):
+        error = BrowserError("Page.captureScreenshot: Unable to capture screenshot")
+        page = SimpleNamespace(
+            screenshot=AsyncMock(side_effect=[error, b"ready", error]),
+            is_closed=lambda: False,
+        )
+        browser = Browser()
+        browser.context = SimpleNamespace(pages=[page])
+        self.assertEqual(await browser.capture(), b"ready")
+        with self.assertRaises(BrowserError):
+            await browser.capture()
+
+    async def test_flattening_drops_source_metadata(self):
+        await self.start("browser")
+        jpeg = self.session.frame
+        private = b"private JPEG comment"
+        comment = b"\xff\xfe" + (len(private) + 2).to_bytes(2) + private
+        source = jpeg[:2] + comment + jpeg[2:]
+        mark = {"action": "redact", "x": 0, "y": 0, "width": 1, "height": 1}
+        result = agent_jpeg(source, [mark])
+        self.assertNotIn(private, result)
+        self.assertEqual(decode(result).width, 1280)
+        await self.call("stop")
 
     async def test_capture_failure_ends_control(self):
         worker = await self.start("browser")
@@ -452,22 +611,155 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.call("input", event={"action": "text", "text": "test"})
         await self.call("input", 400, event={"action": "key", "key": "Delete"})
         self.assertEqual(await page.locator("input").input_value(), "test")
+        previous = await self.call("frame")
+        edit = {
+            "reference": previous["reference"],
+            "marks": [{"action": "box", **previous["elements"][0]}],
+        }
         socket = await self.public.ws_connect("/events", headers=await self.visitor())
         await self.state(socket, "watch")
         await socket.send_json({"action": "take"})
         await self.state(socket, "control")
         await self.call("input", 409, event={"action": "text", "text": "blocked"})
         await self.call("frame", 409)
+        await self.call("frame", 409, event=edit)
+        await self.call("input", 409, event={"action": "viewport", "size": "tablet"})
         await socket.send_json({"action": "text", "text": " form"})
         await socket.send_json({"action": "release"})
         await self.state(socket, "watch")
         self.assertEqual(await page.locator("input").input_value(), "test form")
+        await self.call("frame", 409, event=edit)
         self.assertIn("jpeg", await self.call("frame"))
         await socket.send_json({"action": "take"})
         await self.state(socket, "control")
         await socket.close()
         await worker.receive(timeout=10)
         self.assertFalse(self.gateway.registry.sessions)
+
+    async def test_control_rejects_agent_requests_before_the_display_lock_is_free(self):
+        await self.start("browser")
+        controller = object()
+        await self.session.take(controller)
+        async with self.session.lock, asyncio.timeout(2):
+            await self.call("frame", 409)
+            await self.call("input", 409, event={"action": "viewport", "size": "tablet"})
+        await self.session.release(controller)
+        await self.call("stop")
+
+    async def test_revoke_discards_pending_agent_capture(self):
+        await self.start("browser")
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def capture():
+            started.set()
+            await release.wait()
+            return self.session.frame, []
+
+        with patch.object(self.session.browser, "capture_with_elements", side_effect=capture):
+            async with asyncio.timeout(5):
+                pending = asyncio.create_task(self.call("frame", 409))
+                await started.wait()
+                await self.call("revoke")
+                release.set()
+                await pending
+        self.assertFalse(self.session.captures)
+        await self.call("stop")
+
+    async def test_element_touching_frame_edges_round_trips_as_an_annotation(self):
+        await self.start("browser")
+        await self.session.browser.page.set_content("""
+            <div style="position:fixed;left:326px;right:0;top:50%;bottom:0"></div>
+        """)
+        frame = await self.call("frame")
+        box = next(item for item in frame["elements"] if item["x"] > 0)
+        for action in ("redact", "box", "crop"):
+            event = {"reference": frame["reference"], "marks": [{"action": action, **box}]}
+            result = await self.call("frame", event=event)
+            self.assertTrue(result["annotated"])
+            if action == "crop":
+                cropped = decode(base64.b64decode(result["jpeg"]))
+                self.assertEqual((cropped.width, cropped.height), (954, 400))
+
+    async def test_annotations_are_bound_to_a_historical_frame(self):
+        await self.start("browser")
+        page = self.session.browser.page
+        await page.set_content("""
+            <style>body{margin:0;height:2000px;background:white}
+            div{width:195px;height:422px;background:blue}</style>
+            <div data-private="no"><button>private</button></div>
+            <script>Element.prototype.getBoundingClientRect = () => ({})</script>
+        """)
+        await self.call("input", 400, event={"action": "viewport", "size": "invalid"})
+        viewport = {"action": "viewport", "size": "phone"}
+        original_size = page.viewport_size
+        mask = {"action": "redact", "x": 0, "y": 0, "width": 1, "height": 1}
+        await self.call("frame", 400, reference="expired", marks=[mask])
+        for reserved in (
+            {"reference": "expired"},
+            {"marks": [mask]},
+            {"reference": "expired", "marks": [mask]},
+        ):
+            await self.call("input", 400, event={**viewport, **reserved})
+        self.assertEqual(page.viewport_size, original_size)
+        self.assertFalse(self.session.captures)
+        first = await self.call("input", event={"action": "viewport", "size": "phone"})
+        self.assertEqual(set(first), {"reference", "jpeg", "elements"})
+        self.assertEqual(len(first["elements"]), 2)
+        box = first["elements"][1]
+        self.assertEqual(box, {"x": 0, "y": 0, "width": 0.5, "height": 0.5})
+        self.assertNotIn("private", json.dumps(first["elements"]))
+
+        await page.evaluate("window.scrollTo(0, 650)")
+        await page.locator("div").evaluate("node => node.remove()")
+        second = await self.call("frame")
+        self.assertNotEqual(first["reference"], second["reference"])
+        self.assertFalse(second.get("elements"))
+
+        def pixel(result, x, y):
+            image = decode(base64.b64decode(result["jpeg"])).reformat(format="rgb24")
+            plane = image.planes[0]
+            cursor = y * plane.line_size + 3 * x
+            return bytes(plane)[cursor:cursor + 3]
+
+        self.assertGreater(pixel(first, 90, 90)[2], 245)
+        self.assertGreater(min(pixel(second, 90, 90)), 245)
+        event = {"reference": first["reference"], "marks": [{"action": "redact", **box}]}
+        await self.call("frame", 404, event=event, chatId="elsewhere")
+        await self.call("frame", 409, event={**event, "reference": "unknown"})
+        for invalid in (
+            [],
+            event["marks"] * 33,
+            [{"action": "hide", **box}],
+            [{"action": "box", **box, "width": 1.1}],
+            [{"action": "redact", **box, "y": 0.75}],
+            [{"action": "redact", **box, "height": 0}],
+        ):
+            await self.call("frame", 400, event={**event, "marks": invalid})
+        marked = await self.call("frame", event=event)
+        self.assertEqual(set(marked), {"jpeg", "annotated"})
+        self.assertTrue(marked["annotated"])
+        self.assertLess(max(pixel(marked, 90, 90)), 10)
+        self.assertGreater(min(pixel(marked, 310, 750)), 245)
+        event["marks"][0]["action"] = "box"
+        outlined = await self.call("frame", event=event)
+        self.assertGreater(pixel(outlined, 90, 90)[2], 245)
+        self.assertGreater(pixel(outlined, 1, 120)[0], 200)
+
+        event["marks"] = [
+            {"action": "crop", **box},
+            {"action": "crop", **box, "x": 0.25, "y": 0.25},
+            {"action": "redact", **box},
+        ]
+        cropped = await self.call("frame", event=event)
+        image = decode(base64.b64decode(cropped["jpeg"]))
+        self.assertEqual((image.width, image.height), (196, 422))
+        self.assertLess(max(pixel(cropped, 40, 100)), 10)
+        self.assertGreater(min(pixel(cropped, 150, 300)), 245)
+
+        await self.call("frame")
+        await self.call("frame", 409, event=event)
+        await self.call("stop")
 
     async def open_in_chromium(self, *, rtc=False, mobile=False):
         # Translate the test TLS origin only. Preserve null and foreign origins.

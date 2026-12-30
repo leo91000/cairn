@@ -8,7 +8,8 @@ import re
 import secrets
 
 from aiohttp import WSMsgType, web
-from display import agent_jpeg
+from display import agent_jpeg, element_boxes
+from playwright.async_api import TimeoutError as BrowserTimeout
 
 
 def token():
@@ -67,6 +68,8 @@ class Session:
         self.lock = asyncio.Lock()
         self.node_address = None
         self.pending_input = None
+        self.supports_elements = False
+        self.captures = {}
 
     def active(self):
         return now() < min(self.expiry, self.renew_by) and (
@@ -121,6 +124,7 @@ class Session:
         return cookie
 
     def revoke(self):
+        self.captures = {}
         self.links.clear()
         self.visitors.clear()
         for task, _ in self.streams.values():
@@ -132,6 +136,7 @@ class Session:
         async with self.lock:
             if self.controller is not None or not self.ready:
                 raise web.HTTPConflict()
+            self.captures = {}
             self.controller = socket
             for other, task in self.viewers.items():
                 if other is not socket:
@@ -143,7 +148,7 @@ class Session:
                 self.controller = None
 
     async def snapshot(self, socket):
-        # Serialize capture with takeover and input. None represents the agent.
+        # Serialize viewer refresh with takeover and input.
         async with self.lock:
             if not self.ready or (self.controller is not None and self.controller is not socket):
                 raise web.HTTPConflict()
@@ -156,41 +161,105 @@ class Session:
         async with self.lock:
             if self.controller is not controller or not self.ready:
                 raise web.HTTPConflict()
-            if self.kind == "android":
-                if not valid_emulator_event(event):
-                    raise web.HTTPBadRequest()
-            elif event["action"] not in {"tap", "swipe", "key", "text", "navigate"}:
-                raise web.HTTPBadRequest()
-            if self.kind == "browser":
-                await self.browser.dispatch(event)
-                self.frame = await self.browser.capture()
-            elif self.kind in ("nodeBrowser", "android"):
-                # Pair the returned image with this action before granting another turn.
-                ack = asyncio.get_running_loop().create_future()
-                reference = token()
-                self.pending_input = (reference, ack)
-                try:
-                    await self.worker.send_json({"reference": reference, "event": event})
-                    await asyncio.wait_for(ack, timeout=6)
-                except TimeoutError as error:
-                    raise web.HTTPGatewayTimeout() from error
-                finally:
-                    self.pending_input = None
-            else:
-                raise web.HTTPBadRequest()
-            return self.frame
+            frame, _ = await self._dispatch(event, include_elements=False)
+            return frame
 
-    async def agent_frame(self, event=None):
-        if self.kind not in ("browser", "nodeBrowser", "android"):
+    async def _dispatch(self, event, *, include_elements):
+        # The caller owns the control lock through dispatch and image selection.
+        if self.kind == "android":
+            if not valid_emulator_event(event):
+                raise web.HTTPBadRequest()
+        elif event["action"] == "viewport":
+            if event.get("size") not in ("desktop", "phone", "tablet"):
+                raise web.HTTPBadRequest()
+            if self.kind == "nodeBrowser" and not self.supports_elements:
+                raise web.HTTPConflict()
+        elif event["action"] not in {"tap", "swipe", "key", "text", "navigate"}:
+            raise web.HTTPBadRequest()
+        if self.kind == "browser":
+            try:
+                await self.browser.dispatch(event)
+            except (asyncio.CancelledError, BrowserTimeout, TimeoutError):
+                # Chromium can commit a navigation even after the caller
+                # cancels or Playwright stops waiting for the response.
+                self.expiry = 0
+                self.revoke()
+                raise
+            if include_elements:
+                self.frame, elements = await self.browser.capture_with_elements()
+                return self.frame, elements
+            self.frame = await self.browser.capture()
+            return self.frame, []
+        if self.kind in ("nodeBrowser", "android"):
+            return await self._worker_frame(event, include_elements)
+        raise web.HTTPBadRequest()
+
+    async def _worker_frame(self, event, include_elements):
+        ack = asyncio.get_running_loop().create_future()
+        reference = token()
+        navigation = self.kind == "nodeBrowser" and (
+            event["action"] == "navigate" or (event["action"] == "key" and event.get("key") == "Back")
+        )
+        self.pending_input = (reference, ack, navigation)
+        try:
+            await self.worker.send_json({
+                "reference": reference,
+                "event": event,
+                "includeElements": include_elements,
+            })
+            return await asyncio.wait_for(ack, timeout=6)
+        except TimeoutError as error:
+            raise web.HTTPGatewayTimeout() from error
+        finally:
+            # The worker may still execute a command after our caller leaves.
+            # Retire the session before releasing the lock. The sweeper will
+            # close its socket, and no new viewer can take control in between.
+            if not ack.done() or ack.cancelled():
+                self.expiry = 0
+                self.revoke()
+            self.pending_input = None
+
+    async def agent_frame(self, event=None, annotation=None):
+        # Never queue an agent request behind an in-flight human action and
+        # execute it after control is returned or revoked.
+        if self.controller is not None or not self.ready:
             raise web.HTTPConflict()
-        if event is None:
-            frame, _ = await self.snapshot(None)
-        else:
-            frame = await self.dispatch(event, None)
-        frame = await asyncio.to_thread(agent_jpeg, frame)
-        if not self.active() or self.controller is not None:
-            raise web.HTTPConflict()
-        return {"jpeg": base64.b64encode(frame).decode()}
+        captures = self.captures
+        async with self.lock:
+            if self.kind not in ("browser", "nodeBrowser", "android"):
+                raise web.HTTPConflict()
+            if not self.ready or self.controller is not None or self.captures is not captures:
+                raise web.HTTPConflict()
+            if annotation is not None:
+                # A stale reference must never silently select a newer screen.
+                if set(annotation) != {"reference", "marks"} or not annotation["marks"]:
+                    raise web.HTTPBadRequest()
+                original = captures.get(annotation["reference"])
+                if original is None:
+                    raise web.HTTPConflict()
+                frame = await asyncio.to_thread(agent_jpeg, original, annotation["marks"])
+                result = {"annotated": True}
+            else:
+                if event is not None:
+                    frame, elements = await self._dispatch(event, include_elements=True)
+                elif self.browser:
+                    self.frame, elements = await self.browser.capture_with_elements()
+                    frame = self.frame
+                elif self.kind == "nodeBrowser" and self.supports_elements:
+                    frame, elements = await self._worker_frame({"action": "snapshot"}, True)
+                else:
+                    frame, elements = self.frame, []
+                frame = await asyncio.to_thread(agent_jpeg, frame)
+                reference = token()
+                result = {"reference": reference}
+                if elements and self.kind != "android":
+                    result["elements"] = element_boxes(elements)
+                if len(captures) == 2:
+                    del captures[next(iter(captures))]
+                captures[reference] = frame
+            if not self.ready or self.captures is not captures:
+                raise web.HTTPConflict()
+            return {**result, "jpeg": base64.b64encode(frame).decode()}
 
     def receive(self, message):
         if self.kind in ("nodeBrowser", "android"):
@@ -200,13 +269,25 @@ class Session:
             elif message.type == WSMsgType.TEXT:
                 update = message.json()
                 self.node_address = str(update.get("address", ""))[:2048]
+                self.supports_elements = update.get("supportsElements") is True
                 if self.pending_input:
-                    expected, pending = self.pending_input
-                    if update.get("reference") == expected and not pending.done():
-                        if update.get("failed"):
-                            pending.set_exception(ValueError("Node action failed"))
-                        else:
-                            pending.set_result(None)
+                    expected, pending, navigation = self.pending_input
+                    if pending.done():
+                        return
+                    acknowledged = update.get("reference") == expected
+                    # Older node browsers did not distinguish a navigation
+                    # timeout from a definitive rejection.
+                    uncertain = (
+                        navigation and acknowledged and update.get("failed") and not update.get("settled")
+                    )
+                    if update.get("timedOut") == expected or uncertain:
+                        self.expiry = 0
+                        self.revoke()
+                        pending.set_exception(web.HTTPGatewayTimeout())
+                    elif acknowledged and update.get("failed"):
+                        pending.set_exception(ValueError("Node action failed"))
+                    elif acknowledged:
+                        pending.set_result((self.frame, update.get("elements", [])))
         elif self.kind == "web" and message.type == WSMsgType.TEXT:
             item = message.json()
             stream = self.streams.get(item["id"])
@@ -294,6 +375,12 @@ class Sessions:
         session = self.sessions.get(body.get("id"))
         if not session or session.scope != scope or session.chat != chat or not session.active():
             raise web.HTTPNotFound()
+        if "marks" in body or "reference" in body:
+            raise web.HTTPBadRequest()
+        if action == "input":
+            event = body.get("event")
+            if not isinstance(event, dict) or "marks" in event or "reference" in event:
+                raise web.HTTPBadRequest()
         if action == "renew":
             session.renew_by = now() + 30
         elif action == "stop":
@@ -304,8 +391,10 @@ class Sessions:
             session.link(
                 body.get("ticket"), shared=action == "share", human=body.get("human") is True
             )
-        elif action in ("frame", "input"):
-            return await session.agent_frame(body["event"] if action == "input" else None)
+        elif action == "frame":
+            return await session.agent_frame(annotation=body.get("event"))
+        elif action == "input":
+            return await session.agent_frame(event=body["event"])
         else:
             raise web.HTTPBadRequest()
         return {"ok": True}

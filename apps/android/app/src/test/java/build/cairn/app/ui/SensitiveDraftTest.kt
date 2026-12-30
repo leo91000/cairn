@@ -1,5 +1,6 @@
 package build.cairn.app.ui
 
+import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.saveable.SaverScope
 import androidx.compose.ui.text.TextRange
 import build.cairn.app.data.*
@@ -290,6 +291,20 @@ class SensitiveDraftTest {
             assertFalse(sensitiveText.containsMatchIn(protectedComment(text)))
             if (matches.isEmpty()) assertEquals(text, safeDraftText(text))
         }
+    }
+
+    @Test
+    fun restoringAnOlderEditorDropsUnprotectedTextAndRetryKeys() {
+        val token = "ghp_0123456789abcdefghij"
+        val editor = TextFieldState("before $token after")
+        val field = with(TextFieldState.Saver) { SaverScope { true }.save(editor) }
+        val metadata = ChatDraft(submissionKey = token, submissionMovedKey = "before $token")
+        val saver = ComposerState.saver(null)
+        val restored = checkNotNull(saver.restore(listOf(field, wireJson.encodeToString(metadata))))
+        assertEquals("before ⟦masqué 0⟧ after", restored.text)
+        assertFalse(restored.review.canInclude("⟦masqué 0⟧", restored.text))
+        val saved = with(saver) { SaverScope { true }.save(restored) }
+        assertFalse(saved.toString().contains(token))
     }
 
     @Test

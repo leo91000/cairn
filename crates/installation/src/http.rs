@@ -403,7 +403,11 @@ fn owner_operation(method: &str, path: &str) -> bool {
             ..,
         ] => true,
         ["chats", _, "artifacts", _, "visibility"] => !read,
-        ["chats", _, "share" | "delete-artifacts" | "live"] => true,
+        [
+            "chats",
+            _,
+            "share" | "delete-artifacts" | "live" | "dictation",
+        ] => true,
         _ => false,
     }
 }
@@ -456,6 +460,13 @@ impl Input {
             } else if path == "/browser-profile" {
                 // Bounded to match mcps/channel.rs's 1 MB remote-node relay frame limit.
                 1_000_000
+            } else if parts.method == "POST"
+                && matches!(
+                    path.split('/').collect::<Vec<_>>().as_slice(),
+                    ["", "api", "chats", _, "dictation"]
+                )
+            {
+                crate::dictation::MAX_BODY
             } else if skill_batch
                 || path == "/api/skills/stage"
                 || path.ends_with("/avatar/upload")
@@ -715,14 +726,21 @@ async fn raw_route(app: &App, path: &str, request: Request) -> Result<Route> {
             let chat = resolve_chat_id(s, chat).await?;
             s.attachment_http(&chat, id, request).await?
         }
-        ["", "api", "chats", chat, "live"] if request.method() == Method::POST => {
+        ["", "api", "chats", chat, operation @ ("live" | "dictation")]
+            if request.method() == Method::POST =>
+        {
             let input = Input::read(request).await?;
             let chat = resolve_chat_id(s, chat).await?;
             if input.body["chatId"] != chat {
                 return Err(Error::bad("The conversation ID must match the path."));
             }
             let context = crate::capabilities::ResumeContext::http(&input)?;
-            Json(crate::live_sessions::manage(s, context, input.body).await?).into_response()
+            let result = if *operation == "dictation" {
+                crate::dictation::manage(s, context, input.body).await?
+            } else {
+                crate::live_sessions::manage(s, context, input.body).await?
+            };
+            Json(result).into_response()
         }
         // Like visibility, deletion manages stored files even when the
         // conversation's agent or native execution node is no longer available.

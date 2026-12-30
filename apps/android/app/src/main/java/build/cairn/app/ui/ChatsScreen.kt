@@ -200,7 +200,10 @@ internal fun ChatPage(
             ?.let { "chat:${chat.id}" to it },
     )
     val savedDraft = remember(draftKey) { vm.chatDrafts[draftKey] ?: ChatDraft() }
-    val savedTarget = savedDraft.target?.takeIf { id == null && savedDraft.kept }
+    val savedTarget =
+        savedDraft.target?.takeIf {
+            id == null && (savedDraft.kept || vm.hasComposerTools(draftKey))
+        }
     // A conversation opened on the message just sent has nothing to show while it connects.
     val firstMessage =
         remember(id) {
@@ -290,6 +293,7 @@ internal fun ChatPage(
             else -> ResumeReasoningIntent.Untouched
         }
     var followupEditor by remember(id) { mutableStateOf<FollowupEditor?>(null) }
+    var dictating by remember(draftKey) { mutableStateOf(false) }
     var attaching by rememberSaveable(id) { mutableStateOf(false) }
     var follow by rememberSaveable(id) { mutableStateOf(true) }
     var showLive by rememberSaveable(id) { mutableStateOf(false) }
@@ -348,6 +352,10 @@ internal fun ChatPage(
     }
     val draftScope = remember { vm.draftScope }
     val draftPage = page.takeIf { id == null }
+    val visualPicker =
+        key(draftKey, draftScope) { rememberVisualPicker(vm, draftKey, draftScope, composer) }
+    val visual = vm.visualDraft?.takeIf { it.draftKey == draftKey && vm.draftScope == draftScope }
+    val reviewingDraft = vm.dictations[draftKey] != null || visual != null
     fun persistDraft() = composer.persist(vm, draftKey, draftScope, draftPage)
     SideEffect {
         if (id != null && chatDeletionConfirmed(chat, live)) vm.discardDeletedChatDraft(id)
@@ -454,7 +462,13 @@ internal fun ChatPage(
 
     // A member the owner has not yet given any agent cannot start a conversation.
     val noAgent = id == null && state.usableAgents?.isEmpty() == true
-    val composerEnabled = !state.busy && !readOnly && !noAgent
+    // Upload progress belongs to one page, but the reservation covers every restored
+    // copy until persistence reconciles the acknowledgement. Recheck late callbacks too.
+    fun submitting() =
+        draftKey in vm.sendingDrafts || vm.receiptFor(draftKey, composer.submissionId) != null
+    fun canChangeDraft() = !vm.state.value.busy && !submitting()
+    val draftEnabled = !state.busy && !submitting()
+    val composerEnabled = draftEnabled && !readOnly && !noAgent
     val composerFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     var writing by rememberSaveable(id) { mutableStateOf(false) }
@@ -773,7 +787,8 @@ internal fun ChatPage(
         if (mention == null || mention.start == dismissedMention) emptyList()
         else matchSkills(skillOptions, mention.query)
     val showSkills =
-        writing &&
+        composerEnabled &&
+            writing &&
             mention != null &&
             mention.start != dismissedMention &&
             (suggestions.isNotEmpty() || mention.query.firstOrNull()?.isDigit() != true)
@@ -819,7 +834,26 @@ internal fun ChatPage(
         if (changesRunningAgent || steerBlocked) "queue"
         else pending.find { it.id == composer.editing }?.mode ?: "queue"
     val questions = chat?.questions.orEmpty().filter { it.status == "pending" }
+    vm.dictations[draftKey]?.let { voice ->
+        StopVoiceWhenCovered(
+            voice,
+            questions.map { it.id },
+            asking != null ||
+                side.open ||
+                panelOpen ||
+                reviewing ||
+                attaching ||
+                choosing ||
+                showLive ||
+                visual?.current != null ||
+                !shown,
+        )
+    }
+
     fun clearDraft() {
+        if (!canChangeDraft()) return
+        vm.dictations.cancel(draftKey)
+        if (visual != null) vm.visualDraft = null
         setResumeReasoningIntent(ResumeReasoningIntent.Untouched)
         composer.clear(vm.files)
     }
@@ -837,7 +871,14 @@ internal fun ChatPage(
         planApproval: PlanApproval? = null,
         confirmed: Boolean = false,
     ) {
-        if (readOnly || noAgent || incompatibleAcp) return
+        if (
+            readOnly ||
+                noAgent ||
+                incompatibleAcp ||
+                vm.dictations[draftKey] != null ||
+                vm.visualDraft?.draftKey == draftKey
+        )
+            return
         if (
             planApproval == null && !confirmed && composer.review.needsConfirmation(composer.text)
         ) {
@@ -887,7 +928,8 @@ internal fun ChatPage(
         send(mode, plan, confirmed = true)
     }
     fun edit(message: ChatMessage) {
-        if (!composer.isEmpty) {
+        if (!canChangeDraft()) return
+        if (!composer.isEmpty || reviewingDraft) {
             vm.report(
                 IllegalStateException(
                     "Envoyez ou effacez votre brouillon avant de modifier la file d’attente."
@@ -954,7 +996,8 @@ internal fun ChatPage(
     // the agent's usual permissions.
     fun implementPlan(entry: TimelineEntry) {
         if (
-            !composer.isEmpty ||
+            reviewingDraft ||
+                !composer.isEmpty ||
                 composer.editing != null ||
                 active ||
                 pending.isNotEmpty() ||
@@ -1054,7 +1097,8 @@ internal fun ChatPage(
     )
     val agentName = chat?.agentName?.ifBlank { null } ?: selectedAgent?.name ?: "Agent"
     val canFoldComposer =
-        chat != null &&
+        !reviewingDraft &&
+            chat != null &&
             timeline.isNotEmpty() &&
             !readOnly &&
             composer.editing == null &&
@@ -1096,7 +1140,7 @@ internal fun ChatPage(
     val otherDrafts =
         remember(draftKey, usableAgents, vm.sendingDrafts) {
             if (id != null) emptyList()
-            else otherNewDrafts(vm.chatDrafts - vm.sendingDrafts, draftKey)
+            else otherNewDrafts(vm.chatDrafts - vm.sendingDrafts, draftKey, vm::hasComposerTools)
         }
     fun beginWriting() {
         if (compact && !writing) Analytics.track("conversation_composer_expanded")
@@ -1138,7 +1182,7 @@ internal fun ChatPage(
         remember(chat?.id) {
             chat?.id?.let { chatId ->
                 AttachmentReuse(chatId) { attachment ->
-                    if (vm.state.value.busy) return@AttachmentReuse
+                    if (!canChangeDraft()) return@AttachmentReuse
 
                     try {
                         composer.attachments = reuseAttachment(composer.attachments, attachment)
@@ -2014,7 +2058,8 @@ internal fun ChatPage(
                                                             ({ implementPlan(it) })
                                                         else null,
                                                     canImplement =
-                                                        !readOnly &&
+                                                        !reviewingDraft &&
+                                                            !readOnly &&
                                                             !state.busy &&
                                                             !active &&
                                                             pending.isEmpty() &&
@@ -2399,6 +2444,7 @@ internal fun ChatPage(
                             SecretRequestsBanner(vm.api, chat.id, active, chat.agentName)
                         // Questions the conversation opens with are already there.
                         QuestionBanner(questions, readOnly, isLive()) {
+                            vm.dictations[draftKey]?.stop()
                             asking = it
                         }
                         if (noAgent)
@@ -2490,6 +2536,66 @@ internal fun ChatPage(
                                     ) {
                                         choosingTarget = it.takeIf { choosingTarget != it }
                                     }
+                                val voice = vm.dictations[draftKey]
+                                val voiceProject =
+                                    dictationProject(id, chat, composer.project, voice)
+                                if (
+                                    readOnly ||
+                                        noAgent ||
+                                        composer.editing != null ||
+                                        (voice != null &&
+                                            (voice.editing != composer.editing ||
+                                                voice.project != voiceProject))
+                                ) {
+                                    LaunchedEffect(draftKey) {
+                                        vm.dictations.cancel(draftKey)
+                                        dictating = false
+                                    }
+                                } else if (voiceProject == null) {
+                                    if (dictating)
+                                        AlertDialog(
+                                            onDismissRequest = { dictating = false },
+                                            title = { Text("Dictée en français") },
+                                            text = { Text("Chargement de la conversation…") },
+                                            confirmButton = {
+                                                TextButton({ dictating = false }) { Text("Fermer") }
+                                            },
+                                        )
+                                } else if (dictating || voice != null) {
+                                    key(draftKey) {
+                                        VoiceComposer(
+                                            vm,
+                                            draftKey,
+                                            draftScope,
+                                            composer,
+                                            id.takeIf { state.isOwner },
+                                            voiceProject,
+                                            state.projects.find { it.id == voiceProject }?.name,
+                                            composerEnabled && (id == null || chat != null),
+                                            dictating,
+                                        ) {
+                                            dictating = it
+                                        }
+                                    }
+                                }
+                                if (visual == null && !readOnly && !noAgent)
+                                    ForeignCaptureNotice(vm, draftKey, draftScope)
+                                if (visual != null) {
+                                    if (readOnly || noAgent || visual.editing != composer.editing) {
+                                        LaunchedEffect(visual) {
+                                            if (vm.visualDraft === visual) vm.visualDraft = null
+                                        }
+                                    } else
+                                        key(draftKey) {
+                                            VisualComposer(
+                                                vm,
+                                                visual,
+                                                composer,
+                                                draftScope,
+                                                composerEnabled,
+                                            )
+                                        }
+                                }
                                 if (incompatibleAcp)
                                     TextButton(
                                         onClick = {
@@ -2525,11 +2631,30 @@ internal fun ChatPage(
                                         composer.rejected,
                                         composer.uploadProgress,
                                         composer.uploadErrors,
-                                        remove = { composer.removeAttachment(vm.files, it) },
+                                        enabled = draftEnabled,
+                                        remove = { key ->
+                                            if (!canChangeDraft()) return@ComposerAttachments
+                                            if (
+                                                visual?.originals?.any {
+                                                    it.attachment.id == key
+                                                } == true
+                                            )
+                                                vm.visualDraft = null
+                                            composer.removeAttachment(vm.files, key)
+                                        },
                                         dismiss = { key ->
+                                            if (!canChangeDraft()) return@ComposerAttachments
                                             composer.rejected =
                                                 composer.rejected.filter { it.id != key }
                                         },
+                                    )
+                                if (composer.attachments.isNotEmpty())
+                                    DraftImageAction(
+                                        vm,
+                                        draftKey,
+                                        draftScope,
+                                        composer,
+                                        composerEnabled,
                                     )
                                 if (composer.editing != null)
                                     Row {
@@ -2537,7 +2662,9 @@ internal fun ChatPage(
                                             "Modifier le message en attente",
                                             Modifier.weight(1f),
                                         )
-                                        TextButton(onClick = ::clearDraft) { Text("Annuler") }
+                                        TextButton(enabled = draftEnabled, onClick = ::clearDraft) {
+                                            Text("Annuler")
+                                        }
                                     }
                                 if (composer.editing == null)
                                     goalHint(composer.text, chat?.goal != null)?.let {
@@ -2562,6 +2689,7 @@ internal fun ChatPage(
                                                     ?: "Projet"
                                         },
                                     ) { skill ->
+                                        if (!canChangeDraft()) return@SkillSuggestions
                                         val inserted =
                                             insertSkill(
                                                 TextFieldValue(
@@ -2709,7 +2837,14 @@ internal fun ChatPage(
                                         if (attaching)
                                             AttachSheet(
                                                 remaining = 8 - composer.attachments.size,
+                                                dictate =
+                                                    composer.dictationAction {
+                                                        beginWriting()
+                                                        dictating = true
+                                                    },
+                                                annotate = visualPicker,
                                                 hidePaste = { value ->
+                                                    if (!canChangeDraft()) return@AttachSheet
                                                     if (value.isBlank() || value.length > 50000)
                                                         vm.notify(
                                                             "Copiez un texte de 50 000 caractères maximum."
@@ -2789,7 +2924,7 @@ internal fun ChatPage(
                                                     Modifier.padding(end = 4.dp)
                                                         .testTag("plan-toggle"),
                                                 enabled =
-                                                    !state.busy &&
+                                                    composerEnabled &&
                                                         (planAvailable || composer.planning),
                                                 leadingIcon = {
                                                     Icon(
@@ -2817,12 +2952,16 @@ internal fun ChatPage(
                                                 "Programmer un message",
                                                 CairnIcons.Calendar,
                                                 size = 40.dp,
-                                                enabled = !state.busy && live.error == null,
+                                                enabled =
+                                                    !reviewingDraft &&
+                                                        !state.busy &&
+                                                        live.error == null,
                                             ) {
                                                 followupEditor = FollowupEditor(composer.text)
                                             }
                                         val canSend =
-                                            !planBlocked &&
+                                            !reviewingDraft &&
+                                                !planBlocked &&
                                                 !incompatibleAcp &&
                                                 composerEnabled &&
                                                 composer.rejected.isEmpty() &&
@@ -3002,7 +3141,22 @@ internal fun ChatPage(
                     } else side.unreachable(itemId, replyEventId)
                 }
             if (showLive && chat?.lifecycle == "active" && state.isOwner)
-                key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
+                key(chat.id) {
+                    val editing = remember { composer.editing }
+                    LiveSessions(
+                        { vm.api },
+                        chat.id,
+                        capture =
+                            if (composerEnabled)
+                                { frame ->
+                                    if (composer.editing == editing)
+                                        vm.openCapture(draftKey, draftScope, editing, frame)
+                                }
+                            else null,
+                    ) {
+                        showLive = false
+                    }
+                }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharing(vm, chat.id) { sharing = false }
             if (forking && chat != null && !readOnly) {

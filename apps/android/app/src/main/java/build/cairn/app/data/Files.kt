@@ -12,7 +12,43 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
 @Serializable
-data class DraftAttachment(val attachment: ChatAttachment, val localPath: String? = null)
+enum class VisualRole(val caption: String) {
+    Capture("Capture"),
+    Before("Avant"),
+    After("Après"),
+}
+
+private val editableMediaTypes = setOf("image/png", "image/jpeg", "image/webp", "image/gif")
+private val editableExtensions = setOf("png", "jpg", "jpeg", "webp", "gif")
+
+private fun String?.baseMediaType() = orEmpty().substringBefore(';').trim().lowercase()
+
+private fun String.isGenericMediaType() = isEmpty() || this == "application/octet-stream"
+
+/** An import hint only. The editor still decodes and bounds the original bytes before use. */
+private fun isRasterImport(name: String, mediaType: String): Boolean {
+    val type = mediaType.baseMediaType()
+    if (!type.isGenericMediaType()) return type in editableMediaTypes
+    return name.lastIndexOf('.') > 0 &&
+        name.substringAfterLast('.').lowercase() in editableExtensions
+}
+
+@Serializable
+data class DraftAttachment(
+    val attachment: ChatAttachment,
+    val localPath: String? = null,
+    /** A lost upload response does not prove that these pixels stayed on this device. */
+    val uploadAttempted: Boolean = false,
+    /** Local provenance set only when flattening. Imported names are never trusted. */
+    val visualRole: VisualRole? = null,
+) {
+    val editableImage: Boolean
+        get() =
+            localPath != null &&
+                attachment.chatId.isEmpty() &&
+                !uploadAttempted &&
+                isRasterImport(attachment.name, attachment.mediaType)
+}
 
 const val MAX_ATTACHMENT_BYTES = 10L * 1024 * 1024
 const val MAX_MESSAGE_ATTACHMENT_BYTES = 40L * 1024 * 1024
@@ -71,8 +107,12 @@ class Files(private val context: Context) {
     suspend fun stage(uri: Uri, mediaType: String? = null): DraftAttachment =
         withContext(Dispatchers.IO) {
             val expectedGeneration = synchronized(cacheLock) { generation }
+            val reported = context.contentResolver.getType(uri)
+            val pasted = mediaType.baseMediaType()
             val mime =
-                context.contentResolver.getType(uri) ?: mediaType ?: "application/octet-stream"
+                if (reported.baseMediaType().isGenericMediaType() && pasted in editableMediaTypes)
+                    pasted
+                else reported ?: mediaType ?: "application/octet-stream"
             var name =
                 if (mime.startsWith("image/"))
                     "image.${mime.substringAfter('/').substringBefore('+')}"
@@ -125,12 +165,7 @@ class Files(private val context: Context) {
                         name = name,
                         size = total.toInt(),
                         mediaType = mime,
-                        kind =
-                            if (
-                                mime in listOf("image/png", "image/jpeg", "image/webp", "image/gif")
-                            )
-                                "image"
-                            else "file",
+                        kind = if (isRasterImport(name, mime)) "image" else "file",
                     ),
                     file.path,
                 )
@@ -193,6 +228,64 @@ class Files(private val context: Context) {
             throw e
         }
         return StagedFiles(accepted, refused)
+    }
+
+    /** Stage a comparison atomically. No original file is ever added to the draft. */
+    internal suspend fun stageVisuals(
+        current: List<DraftAttachment>,
+        frames: List<VisualFrame>,
+    ): List<DraftAttachment> {
+        require(frames.size in 1..2 && current.size + frames.size <= MAX_MESSAGE_ATTACHMENTS)
+        val expected = synchronized(cacheLock) { generation }
+        val written = mutableListOf<File>()
+        try {
+            return withContext(Dispatchers.IO) {
+                var total = current.sumOf { it.attachment.size.toLong() }
+                val names =
+                    (current + frames.mapNotNull { it.replacing }).mapTo(mutableSetOf()) {
+                        it.attachment.name.lowercase()
+                    }
+                frames.mapIndexed { index, frame ->
+                    val id = UUID.randomUUID().toString()
+                    val file = File(root, "$id-upload")
+                    written += file
+                    file.outputStream().use(frame::flatten)
+                    val size = file.length()
+                    total += size
+                    require(
+                        size in 1..MAX_ATTACHMENT_BYTES && total <= MAX_MESSAGE_ATTACHMENT_BYTES
+                    )
+                    synchronized(cacheLock) { check(expected == generation) }
+                    val previous = frame.replacing?.takeIf { it.visualRole != null }
+                    val name =
+                        previous?.attachment?.name
+                            ?: generateSequence {
+                                "capture-${UUID.randomUUID().toString().takeLast(12)}.png"
+                            }
+                                .first { names.add(it) }
+                    val role =
+                        when {
+                            frames.size == 1 -> previous?.visualRole ?: VisualRole.Capture
+                            index == 0 -> VisualRole.Before
+                            else -> VisualRole.After
+                        }
+                    DraftAttachment(
+                        ChatAttachment(
+                            id = id,
+                            name = name,
+                            mediaType = "image/png",
+                            size = size.toInt(),
+                            kind = "image",
+                        ),
+                        file.path,
+                        visualRole = role,
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            written.forEach { it.delete() }
+            throw e
+        }
     }
 
     fun discard(items: List<DraftAttachment>) {

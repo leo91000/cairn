@@ -49,6 +49,15 @@ export function extension(name: string) {
   return /^[a-z0-9]{1,8}$/i.test(value) ? value.toLowerCase() : ''
 }
 
+// File providers can omit the type. Only offer the raster editor for formats
+// it can flatten. Both the editor and comparison still decode the actual bytes.
+export function isRasterImport(file: Pick<File, 'type' | 'name'>) {
+  const mime = file.type.split(';', 1)[0].trim().toLowerCase()
+  if (!mime || mime === 'application/octet-stream')
+    return ['png', 'jpg', 'jpeg', 'webp', 'gif'].includes(extension(file.name))
+  return ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mime)
+}
+
 export function family(attachment: Named): FileFamily {
   if (attachment.kind === 'image')
     return 'image'
