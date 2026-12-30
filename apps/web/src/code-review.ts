@@ -2,6 +2,7 @@ import type { Chat } from '../../../packages/contracts/chats'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { computed, ref, shallowRef } from 'vue'
 import { questionAnswerText } from './question-answer'
+import { reviewPreview } from './sent-review'
 
 export interface Revision {
   revision: string
@@ -77,10 +78,10 @@ type Request = { action: 'list' }
 // Delivered messages can leave the queue. Use the already loaded timeline
 // cards for their labels without fetching history to populate the selector.
 export function reviewTitles(chat: Pick<Chat, 'id' | 'messages'>, timeline: readonly TimelineEntry[]) {
-  const titles = new Map(chat.messages.map(message => [message.id, questionAnswerText(message.text, message.questionId).trim().slice(0, 60)]))
+  const titles = new Map(chat.messages.map(message => [message.id, reviewPreview(questionAnswerText(message.text, message.questionId)).trim().slice(0, 60)]))
   for (const { chatId, content } of timeline) {
     if (chatId === chat.id && content.kind === 'userMessage' && content.messageId && !titles.get(content.messageId))
-      titles.set(content.messageId, questionAnswerText(content.text, content.questionId).trim().slice(0, 60))
+      titles.set(content.messageId, reviewPreview(questionAnswerText(content.text, content.questionId)).trim().slice(0, 60))
   }
 
   return titles
@@ -125,10 +126,12 @@ export function reviewProjects(revisions: readonly Revision[]) {
   return projects
 }
 
-export function groupReviewFiles(files: ReviewFile[], filter: string) {
+export function groupReviewFiles(files: ReviewFile[], filter: string, unreadOnly = false) {
   const groups = new Map<string, ReviewFile[]>()
   const query = filter.trim().toLowerCase()
   for (const file of files) {
+    if (unreadOnly && file.read)
+      continue
     if (query && ![file.path, file.oldPath].some(name => name?.toLowerCase().includes(query)))
       continue
 

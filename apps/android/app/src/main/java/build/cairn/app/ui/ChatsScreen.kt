@@ -3228,7 +3228,11 @@ internal fun ChatPage(
                             .filter { it.canForkHere() }
                             .map { card ->
                                 val speaker = if (card.userMessage) "Vous" else "Agent"
-                                val preview = card.messageText().take(80).ifBlank { "Pièce jointe" }
+                                val text = card.messageText()
+                                val preview =
+                                    (if (card.userMessage) reviewPreview(text) else text)
+                                        .take(80)
+                                        .ifBlank { "Pièce jointe" }
                                 card.source to "$speaker · $preview"
                             }
                     }

@@ -16,6 +16,7 @@ import ActivityContent from '../components/ActivityContent.vue'
 import ArtifactRail from '../components/ArtifactRail.vue'
 import BrandWordmark from '../components/BrandWordmark.vue'
 import Icon from '../components/Icon.vue'
+import SentReview from '../components/SentReview.vue'
 import UiButton from '../components/UiButton.vue'
 import { deliveryEntries } from '../deliverables'
 import {
@@ -281,7 +282,9 @@ onMounted(() => {
           <article v-else-if="entry.kind === 'message' && entry.role === 'user'" tabindex="-1" class="activity-message chat-message outline-none ml-auto! flex w-fit max-w-[90%] flex-col items-end">
             <span class="sr-only">User</span>
             <div class="user-bubble w-fit max-w-full rounded-card rounded-br-sm">
-              <p v-if="entry.text" class="ml-auto w-fit max-w-full whitespace-pre-wrap text-lg leading-normal wrap-anywhere" v-text="entry.text" />
+              <SentReview v-if="entry.text" :text="entry.text">
+                <p class="ml-auto w-fit max-w-full whitespace-pre-wrap text-lg leading-normal wrap-anywhere" v-text="entry.text" />
+              </SentReview>
               <p v-else class="m-0! text-sm text-muted">
                 Sent attachments, which this link does not share
               </p>

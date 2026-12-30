@@ -84,6 +84,7 @@ import MessageActions from './MessageActions.vue'
 import MessageAttachments from './MessageAttachments.vue'
 import PlanCard from './PlanCard.vue'
 import PlanUpdate from './PlanUpdate.vue'
+import SentReview from './SentReview.vue'
 import SubagentTeam from './SubagentTeam.vue'
 import UiButton from './UiButton.vue'
 import WorkingIndicator from './WorkingIndicator.vue'
@@ -1457,16 +1458,18 @@ defineExpose({
                     <span class="sr-only">You</span>
                     <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
                     <div :class="entry.text ? 'user-bubble w-fit max-w-full rounded-card rounded-br-sm bg-variant px-4 py-3' : 'contents'">
-                      <p v-if="entry.text" class="ml-auto w-fit max-w-full whitespace-pre-wrap text-lg leading-normal">
-                        <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
-                          <span
-                            v-if="segment.skill"
-                            class="rounded bg-accent/12 px-0.5 font-medium text-accent"
-                            :title="`Skill ${segment.skill}`"
-                            v-text="segment.text"
-                          /><span v-else v-text="segment.text" />
-                        </template>
-                      </p>
+                      <SentReview v-if="entry.text" :text="entry.text">
+                        <p class="ml-auto w-fit max-w-full whitespace-pre-wrap text-lg leading-normal">
+                          <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
+                            <span
+                              v-if="segment.skill"
+                              class="rounded bg-accent/12 px-0.5 font-medium text-accent"
+                              :title="`Skill ${segment.skill}`"
+                              v-text="segment.text"
+                            /><span v-else v-text="segment.text" />
+                          </template>
+                        </p>
+                      </SentReview>
                       <p v-delivery-caption="entry.delivery != null" class="flex items-center justify-end gap-2 text-2xs text-muted" :class="entry.text ? 'mt-1.5! mb-0!' : 'm-0!'">
                         <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
                         <span v-if="entry.delivery != null" role="status" class="mr-auto inline-flex items-center gap-1.5 font-medium text-accent">

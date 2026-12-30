@@ -92,6 +92,87 @@ abstract class CodeReviewCases {
     }
 
     @Test
+    fun sentCommentsAreGroupedAndCanBeCollapsedWithoutParsingCodeAsMarkup() {
+        val hash = "a".repeat(40)
+        val note = ReviewNote("src/a.kt", "old", 8, "val color = 1", "Keep red")
+        val review =
+            SentReview(
+                "Atlas",
+                "project",
+                "turn",
+                "rev",
+                "turn",
+                hash,
+                hash,
+                listOf(note, note.copy(side = "new", comment = "**literal**")),
+            )
+        val text = reviewPrefix + Json.encodeToString(review)
+        assertEquals(review, sentReview(text))
+        assertNull(sentReview(text + " extra"))
+        assertNull(
+            sentReview(
+                reviewPrefix + Json.encodeToString(review.copy(annotations = List(33) { note }))
+            )
+        )
+        assertNull(
+            sentReview(
+                reviewPrefix +
+                    Json.encodeToString(review.copy(annotations = listOf(note.copy(line = 0))))
+            )
+        )
+        compose.setContent {
+            CairnTheme {
+                ReviewMessage(checkNotNull(sentReview(text)))
+            }
+        }
+        compose.onNodeWithText("2 commentaires · 1 fichier").assertExists()
+        compose.onNodeWithText("Avant · ligne 8").assertExists()
+        compose.onNodeWithText("Après · ligne 8").assertExists()
+        compose.onNodeWithText("**literal**").assertExists()
+        compose.onNodeWithText("src/a.kt").performClick()
+        compose.onNodeWithText("Keep red").assertDoesNotExist()
+    }
+
+    @Test
+    fun largeReviewComposesVisibleRowsAndAppendsTheNextPage() {
+        MockWebServer().use { server ->
+            val files = List(400) { file.copy(path = "File${it.toString().padStart(3, '0')}.kt") }
+            server.reply(ReviewList(listOf(revision)))
+            server.reply(detail.copy(files = files))
+            repeat(2) { page ->
+                val lines =
+                    List(200) { index ->
+                        val n = 200 * page + index + 1
+                        ReviewDiffLine(newLine = n, text = "val number = $n")
+                    }
+                server.reply(ReviewPage(lines, if (page == 0) 200 else null))
+            }
+            server.mount()
+            await("File000.kt")
+            compose.onNodeWithText("File399.kt").assertDoesNotExist()
+            compose.onNodeWithTag("review-files").performScrollToIndex(400)
+            click("File399.kt")
+            await("+ val number = 1")
+            val first = compose.onNodeWithText("+ val number = 1").fetchSemanticsNode()
+            assertTrue(
+                first.config[androidx.compose.ui.semantics.SemanticsProperties.Text]
+                    .first()
+                    .spanStyles
+                    .isNotEmpty()
+            )
+            compose.onNodeWithText("+ val number = 200").assertDoesNotExist()
+            val list = compose.onNodeWithTag("review-diff")
+            list.performScrollToIndex(201)
+            click("Charger la suite")
+            await("+ val number = 201")
+            list.performScrollToIndex(400)
+            await("+ val number = 400")
+            compose.onNodeWithText("+ val number = 1").assertDoesNotExist()
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test
     fun loadsOnlyRequestedLinesAndSendsBothSidesInOneBatch() {
         MockWebServer().use { server ->
             val old = ReviewDraft("first", "a.txt", "old", 8, "Review this", "alpha", false, false)
@@ -136,6 +217,10 @@ abstract class CodeReviewCases {
             await("a.txt")
             compose.onNodeWithContentDescription("Fichier lu : a.txt").performClick()
             await("1 / 2 fichiers lus")
+            click("Non lus")
+            compose.onNodeWithText("a.txt").assertDoesNotExist()
+            compose.onNodeWithText("b.txt").assertExists()
+            click("Non lus")
             click("a.txt")
             click("Charger la suite")
             await("+ next")
@@ -154,6 +239,7 @@ abstract class CodeReviewCases {
             await("Installation connection lost")
             click("Envoyer à l’agent (3)")
             await("Annotations envoyées.")
+            compose.onNodeWithText("Retour à la conversation").assertExists()
 
             val requests =
                 List(server.requestCount) {

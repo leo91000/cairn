@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { reviewPrefix } from '../../apps/web/src/sent-review'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import { fillSessionStorage } from './account-draft-journey'
 import { enableChatPlan } from './chat-plan-setup'
@@ -1495,6 +1496,12 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
   await expect(review.getByRole('region', { name: 'File diff' })).toContainText('export const tone = \'blue\'')
   await review.getByRole('button', { name: 'Mark read' }).click()
   await expect(review).toContainText('1/2 read')
+  const unread = review.getByRole('button', { name: 'Unread', exact: true })
+  await unread.click()
+  await expect(review.getByRole('button', { name: 'palette.ts' })).toHaveCount(0)
+  await expect(review.getByRole('button', { name: 'theme.ts' })).toBeVisible()
+  await unread.click()
+  await expect(review.locator('.hljs-keyword').first()).toBeVisible()
   // Lose the first save acknowledgement, then fail the focus refresh while
   // the editor is still open. Reconnecting must retry the exact same draft.
   const retries: { id: string, revision: string }[] = []
@@ -1579,5 +1586,147 @@ test('reviews a Git turn on desktop and sends all saved comments together on mob
   const sent = message.text
   expect(sent).toContain('Check the blue contrast')
   expect(sent).toContain('Add a light option')
+  await review.getByRole('button', { name: 'Close dialog' }).click()
+  const receipt = page.getByRole('region', { name: 'Code review', exact: true })
+  await expect(receipt).toContainText('3 comments · 2 files')
+  await expect(receipt).not.toContainText('"annotations"')
+  await expect(receipt.locator('details')).toHaveCount(2)
+  await expect(receipt.locator('.hljs-keyword').first()).toBeVisible()
+  await expect(receipt).toContainText('Old L1')
+  await expect(receipt).toContainText('New L1')
+  await expect(receipt.getByText('Keep red for warnings')).toBeVisible()
+  await expect(receipt.getByText('Check the blue contrast')).toBeVisible()
+  await expect(receipt.getByText('Add a light option')).toBeVisible()
+  await expect(page.getByTestId('conversation-panel')).toBeHidden()
+  await receipt.scrollIntoViewIfNeeded()
+  await expect.poll(() => receipt.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await receipt.screenshot({ path: test.info().outputPath('sent-review-mobile.png'), animations: 'disabled' })
+  await receipt.locator('summary').filter({ hasText: 'palette.ts' }).click()
+  await expect(receipt.getByText('Keep red for warnings')).toBeHidden()
+  await expect(receipt.getByText('Add a light option')).toBeVisible()
+  await receipt.locator('summary').filter({ hasText: 'palette.ts' }).click()
+  await page.setViewportSize({ width: 1360, height: 900 })
+  await receipt.scrollIntoViewIfNeeded()
+  await receipt.screenshot({ path: test.info().outputPath('sent-review-desktop.png'), animations: 'disabled' })
   expect(readFileSync(path.join(projectPath, 'palette.ts'), 'utf8')).toBe(original)
+})
+
+test('a sent code review preserves distinct spaces in file names', async ({ page, workspace }) => {
+  const { chat } = await createGitReviewChat(workspace)
+  const paths = ['src/my file.ts', 'src/my  file.ts']
+  const review = {
+    project: 'Design system',
+    projectId: 'p',
+    turnId: 't',
+    revision: 'r',
+    comparison: 'turn',
+    base: 'a'.repeat(40),
+    head: 'b'.repeat(40),
+    annotations: paths.map(path => ({
+      path,
+      side: 'new',
+      line: 1,
+      excerpt: 'const x = 1',
+      comment: 'Use a name',
+    })),
+  }
+  await sendMessageAndWaitForSuccess(workspace, chat.id, reviewPrefix + JSON.stringify(review))
+  await signIn(page, `/chats/${chat.id}`)
+  const names = page.getByRole('region', { name: 'Code review', exact: true }).locator('summary bdi')
+  await expect(names).toHaveCount(2)
+  expect(await names.allInnerTexts()).toEqual(paths)
+})
+
+test('a queued code review stays readable before delivery and preserves the edit payload', async ({ page, workspace }) => {
+  const { chat } = await createGitReviewChat(workspace)
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Update the theme. fixture:review-changes')
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await signIn(page, `/chats/${chat.id}`)
+  const panel = await openChatDetails(page)
+  await panel.action('Review changes').click()
+  const review = page.getByRole('dialog', { name: 'Review changes' })
+  await review.getByRole('button', { name: 'palette.ts' }).click()
+  await review.getByRole('button', { name: 'Comment on old line 1', exact: true }).click()
+  const editor = page.getByRole('dialog', { name: 'Add review comment' })
+  await editor.getByRole('textbox').fill('Review the shade')
+  await editor.getByRole('button', { name: 'Save draft' }).click()
+  await review.getByRole('button', { name: 'Drafts (1)' }).click()
+  await review.getByRole('button', { name: 'Send review (1)' }).click()
+  await review.getByRole('button', { name: 'Back to conversation' }).click()
+  const queued = page.getByTestId('queued-message')
+  await expect(queued).toContainText('Code review · Design system · 1 comment · 1 file')
+  await queued.getByRole('button', { name: /^Queued message options/ }).click()
+  const sheet = page.getByTestId('queued-message-sheet')
+  await expect(sheet.getByRole('region', { name: 'Code review' })).toContainText('Review the shade')
+  const original = workspace.service.chats.detail(chat.id).messages.at(-1)!.text
+  await sheet.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue(original)
+})
+
+test('pages a large code review without retaining earlier diffs', async ({ page, workspace }) => {
+  test.setTimeout(90000)
+  const { chat } = await createGitReviewChat(workspace)
+  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Update the theme. fixture:review-changes')
+  await useRelayForHttpMocks(page)
+  await signIn(page, `/chats/${chat.id}`)
+  const files = Array.from({ length: 400 }, (_, i) => ({
+    path: `src/group${Math.floor(i / 10)}/file${i}.ts`,
+    added: i ? 1 : 4000,
+    removed: 0,
+    kind: 'added',
+    read: false,
+    binary: false,
+    truncated: false,
+  }))
+  await page.route(`**/api/chats/${chat.id}/review`, async (route) => {
+    const { action, offset } = route.request().postDataJSON()
+    if (action === 'open') {
+      const response = await route.fetch()
+      return route.fulfill({ response, json: { ...await response.json(), files } })
+    }
+
+    if (action !== 'file')
+      return route.continue()
+    const lines = Array.from({ length: 200 }, (_, i) => ({
+      newLine: offset + i + 1,
+      text: `export const value${offset + i} = "sample" // line of TypeScript`,
+    }))
+    return route.fulfill({ json: { lines, nextOffset: offset < 3800 ? offset + 200 : null } })
+  })
+  const panel = await openChatDetails(page)
+  await panel.action('Review changes').click()
+  const diff = page.getByRole('region', { name: 'File diff' })
+  await expect(diff).toContainText('value199 ')
+  const times = await diff.evaluate(async (root) => {
+    const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+    const samples = []
+    for (let i = 1; i < 20; i++) {
+      const start = performance.now()
+      const next = Array.from(root.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Next lines')
+      next!.click()
+      while (!root.textContent?.includes(`value${i * 200 + 199} `)) {
+        if (performance.now() - start > 6000)
+          throw new Error('Review page did not settle')
+        await frame()
+      }
+
+      await frame()
+      samples.push(Math.round(performance.now() - start))
+    }
+
+    return samples
+  })
+  const timings = test.info().outputPath('review-page-to-frame-ms.json')
+  writeFileSync(timings, JSON.stringify(times))
+  await test.info().attach('review-page-to-frame-ms', {
+    path: timings,
+    contentType: 'application/json',
+  })
+  await expect(diff).not.toContainText('value199 ')
+  await expect(diff.locator('.hljs-keyword').first()).toBeVisible()
+  expect(await diff.locator('code .hljs-comment').count()).toBeLessThan(100)
+  await diff.getByRole('button', { name: 'Comment on new line 4000' }).scrollIntoViewIfNeeded()
+  await expect(diff.locator('code').filter({ hasText: 'value3999' }).locator('.hljs-keyword').first()).toBeVisible()
+  await expect(diff.getByRole('button', { name: /Comment on new/ })).toHaveCount(200)
+  await expect(diff.getByRole('button', { name: 'Next lines' })).toBeDisabled()
 })

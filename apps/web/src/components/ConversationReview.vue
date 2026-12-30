@@ -27,12 +27,16 @@ import { guardChatInput } from '../guard-chat-input'
 import {
   Check,
   FileCode,
+  ListFilter,
+  MessageSquare,
   RefreshCw,
   Trash2,
 } from '../icons'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import ReviewCode from './ReviewCode.vue'
+import ReviewLines from './ReviewLines.vue'
 import UiButton from './UiButton.vue'
 
 const props = defineProps<{ chat: Chat, timeline: TimelineEntry[] }>()
@@ -90,7 +94,12 @@ function selectProject(id: string) {
 
 const view = ref<'files' | 'diff' | 'drafts' | 'guide'>('diff')
 const filter = ref('')
-const folders = computed(() => groupReviewFiles(review.value?.files ?? [], filter.value))
+const unreadOnly = ref(false)
+const folders = computed(() => groupReviewFiles(review.value?.files ?? [], filter.value, unreadOnly.value))
+const drafts = computed(() => Map.groupBy(review.value?.drafts ?? [], draft => draft.path))
+const annotated = computed(() => new Set((drafts.value.get(file.value?.path ?? '') ?? [])
+  .filter(note => !note.stale)
+  .map(note => note.side + note.line)))
 const readCount = computed(() => review.value?.files.filter(file => file.read).length)
 const sent = ref(false)
 const annotation = ref<(Annotation & { excerpt: string, revision: string })>()
@@ -104,6 +113,7 @@ watch(view, (section) => {
 watch(() => selected.value?.revision, () => {
   view.value = 'diff'
   filter.value = ''
+  unreadOnly.value = false
   annotation.value = undefined
   sent.value = false
 })
@@ -254,6 +264,13 @@ watch([
             <code v-if="selected.base || selected.head" :title="[selected.base, selected.head].filter(Boolean).join(' → ')">
               {{ selected.base?.slice(0, 10) || 'Unknown base' }} → {{ selected.head?.slice(0, 10) || 'Working tree' }}
             </code>
+            <progress
+              v-if="review.files.length"
+              class="review-progress h-1.5 w-16 overflow-hidden rounded-full"
+              aria-label="Files read"
+              :value="readCount"
+              :max="review.files.length"
+            />
             <span class="tabular-nums">{{ readCount }}/{{ review.files.length }} read</span>
             <template v-if="!review.latest">
               <strong class="text-warning">{{ provisional ? 'Capture in progress' : 'Earlier revision' }}</strong>
@@ -294,20 +311,28 @@ watch([
               :class="{ 'file-sidebar': view === 'diff' }"
               aria-label="Changed files"
             >
-              <div class="sticky top-0 z-1 bg-canvas p-3">
+              <div class="sticky top-0 z-1 flex items-center gap-1 bg-canvas p-2">
                 <input
                   v-model="filter"
+                  class="min-w-0 flex-1"
                   type="search"
                   aria-label="Filter files"
                   placeholder="Filter files"
                 >
+                <button
+                  :aria-pressed="unreadOnly"
+                  class="flex min-h-10 items-center gap-1 rounded-lg px-2 text-xs font-semibold text-muted hover:bg-hover aria-pressed:bg-soft aria-pressed:text-accent"
+                  @click="unreadOnly = !unreadOnly"
+                >
+                  <Icon :name="ListFilter" :size="14" /> Unread
+                </button>
               </div>
-              <div class="px-2 pb-3">
+              <div v-memo="[folders, file?.path, drafts]" class="px-2 pb-3">
                 <p v-if="!folders.length" class="px-2 text-muted">
-                  {{ filter ? 'No matching paths.' : 'No files to show.' }}
+                  {{ unreadOnly && readCount === review.files.length ? 'All files read.' : filter ? 'No matching paths.' : 'No files to show.' }}
                 </p>
                 <details v-for="[folder, files] in folders" :key="folder" open>
-                  <summary class="cursor-pointer px-2 py-2 text-xs font-semibold wrap-anywhere text-muted">
+                  <summary class="cursor-pointer px-2 py-2 text-xs font-semibold wrap-anywhere whitespace-pre-wrap text-muted">
                     {{ folder || 'Repository root' }}
                   </summary>
                   <button
@@ -319,7 +344,10 @@ watch([
                     @click="choose(item)"
                   >
                     <Icon :name="item.read ? Check : FileCode" :size="14" :class="{ 'text-success': item.read }" />
-                    <span class="min-w-0 flex-1 wrap-anywhere" :class="{ 'text-muted': item.read }">{{ item.path.slice(folder.length) }}</span>
+                    <span class="min-w-0 flex-1 wrap-anywhere whitespace-pre-wrap" :class="{ 'text-muted': item.read }">{{ item.path.slice(folder.length) }}</span>
+                    <span v-if="drafts.has(item.path)" class="flex items-center gap-1 rounded bg-soft px-1 text-accent" title="Drafts">
+                      <Icon :name="MessageSquare" :size="12" />{{ drafts.get(item.path)?.length }}
+                    </span>
                     <span v-if="item.binary">Binary</span>
                     <span v-else class="flex shrink-0 gap-1 font-mono tabular-nums">
                       <span class="text-success">+{{ item.added }}</span>
@@ -337,7 +365,7 @@ watch([
               <template v-else>
                 <div class="flex max-h-32 shrink-0 items-center gap-2 overflow-auto border-b border-line px-4 py-3">
                   <div class="min-w-0 flex-1">
-                    <code>{{ file.oldPath ? `${file.oldPath} → ` : '' }}{{ file.path }}</code>
+                    <code class="wrap-anywhere whitespace-pre-wrap">{{ file.oldPath ? `${file.oldPath} → ` : '' }}{{ file.path }}</code>
                     <p class="text-xs text-muted">
                       {{ reviewFileDetails(file) }} <span v-if="file.truncated" class="text-warning">· Truncated diff</span>
                     </p>
@@ -363,34 +391,13 @@ watch([
                     <p class="sticky left-0 mb-2 px-4 text-xs text-muted">
                       {{ provisional ? 'This preview can still change. Wait until the turn ends to add comments.' : 'Choose an old or new line number to add a draft.' }}
                     </p>
-                    <div class="min-w-max font-mono text-xs">
-                      <template v-for="(row, index) in page.lines" :key="index">
-                        <div
-                          v-if="index && row.oldLine && page.lines[index - 1].oldLine && row.oldLine !== page.lines[index - 1].oldLine! + 1"
-                          class="border-y border-line bg-variant px-4 py-1 text-muted"
-                        >
-                          …
-                        </div>
-                        <div
-                          class="flex min-h-7 items-stretch leading-7 phone:min-h-10 phone:leading-10"
-                          :class="row.oldLine == null ? 'bg-success-surface text-success' : row.newLine == null ? 'bg-danger-surface text-danger' : 'text-ink'"
-                        >
-                          <button
-                            v-for="side in (['old', 'new'] as const)"
-                            :key="side"
-                            :aria-label="row[`${side}Line`] ? `Comment on ${side} line ${row[`${side}Line`]}` : undefined"
-                            :aria-hidden="!row[`${side}Line`]"
-                            :disabled="busy || provisional || !row[`${side}Line`]"
-                            class="w-15 shrink-0 border-r border-line text-center select-none enabled:hover:bg-primary enabled:hover:text-on-primary focus-visible:-outline-offset-2"
-                            @click="annotate(side, row)"
-                          >
-                            {{ row[`${side}Line`] }}
-                          </button>
-                          <span class="w-7 shrink-0 text-center select-none">{{ row.oldLine == null ? '+' : row.newLine == null ? '−' : '' }}</span>
-                          <span class="pr-4 whitespace-pre">{{ row.text }}</span>
-                        </div>
-                      </template>
-                    </div>
+                    <ReviewLines
+                      :path="file.path"
+                      :lines="page.lines"
+                      :disabled="busy || provisional"
+                      :annotated="annotated"
+                      @annotate="annotate"
+                    />
                   </template>
                 </div>
                 <div v-if="offsets.length > 1 || page?.nextOffset != null" class="flex shrink-0 items-center justify-between border-t border-line px-4 py-2">
@@ -410,13 +417,16 @@ watch([
                 <p class="text-muted" role="status">
                   {{ sent && !review.drafts.length ? 'Review sent to the agent.' : 'Only you can see these drafts. Send them together as one message in this conversation.' }}
                 </p>
-                <article v-for="draft in review.drafts" :key="draft.id" class="mt-4 border-t border-line pt-4">
+                <UiButton v-if="sent && !review.drafts.length" class="mt-4" @click="emit('close')">
+                  Back to conversation
+                </UiButton>
+                <article v-for="draft in review.drafts" :key="draft.id" class="mt-4 rounded-xl border border-line bg-canvas p-4 phone:p-3">
                   <div class="flex items-start gap-3">
                     <div class="min-w-0 flex-1">
-                      <code>{{ draft.path }} · {{ draft.side }} line {{ draft.line }}</code>
+                      <code class="wrap-anywhere whitespace-pre-wrap">{{ draft.path }} · {{ draft.side }} line {{ draft.line }}</code>
                       <strong v-if="draft.stale" class="ml-2 text-warning">Outdated</strong>
                       <span v-else-if="draft.moved" class="ml-2 text-muted">Repositioned</span>
-                      <pre class="my-2 rounded-lg bg-inset p-3 text-xs wrap-anywhere whitespace-pre-wrap">{{ draft.excerpt }}</pre>
+                      <pre class="my-2 rounded-lg bg-inset p-3 text-xs wrap-anywhere whitespace-pre-wrap"><ReviewCode :path="draft.path" :text="draft.excerpt" /></pre>
                       <p class="wrap-anywhere whitespace-pre-wrap">
                         {{ draft.comment }}
                       </p>
@@ -432,7 +442,7 @@ watch([
                   </div>
                 </article>
               </div>
-              <div class="flex shrink-0 flex-wrap items-center justify-end gap-3 border-t border-line p-4">
+              <div v-if="!sent || review.drafts.length" class="flex shrink-0 flex-wrap items-center justify-end gap-3 border-t border-line p-4">
                 <span v-if="!current" class="text-warning">A verified latest revision is required to send.</span>
                 <span v-else-if="review.drafts.some(item => item.stale)" class="text-warning">Remove outdated drafts before sending.</span>
                 <UiButton variant="primary" :disabled="!canSend" @click="send">
@@ -462,8 +472,8 @@ watch([
     @close="annotation = undefined"
   >
     <form class="grid min-w-0 gap-3 p-5" @submit.prevent="save">
-      <code>{{ annotation.path }} · {{ annotation.side }} line {{ annotation.line }}</code>
-      <pre class="max-h-32 overflow-auto rounded-lg bg-inset p-3 text-xs whitespace-pre-wrap wrap-anywhere">{{ annotation.excerpt }}</pre>
+      <code class="wrap-anywhere whitespace-pre-wrap">{{ annotation.path }} · {{ annotation.side }} line {{ annotation.line }}</code>
+      <pre class="max-h-32 overflow-auto rounded-lg bg-inset p-3 text-xs whitespace-pre-wrap wrap-anywhere"><ReviewCode :path="annotation.path" :text="annotation.excerpt" /></pre>
       <label>Comment
         <textarea
           ref="field"
@@ -500,6 +510,13 @@ watch([
 </template>
 
 <style scoped>
+.review-progress {
+  appearance: none;
+  background: var(--color-line);
+}
+.review-progress::-webkit-progress-bar { background: var(--color-line); }
+.review-progress::-webkit-progress-value { background: var(--color-accent); }
+.review-progress::-moz-progress-bar { background: var(--color-accent); }
 .section-button {
   border-radius: 8px;
   padding: 8px 12px;

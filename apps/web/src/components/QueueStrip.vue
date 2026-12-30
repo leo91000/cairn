@@ -10,11 +10,13 @@ import {
   Trash2,
   Zap,
 } from '../icons'
+import { reviewPreview } from '../sent-review'
 import { speedNote } from '../speeds'
 import AttachmentThumb from './AttachmentThumb.vue'
 import Icon from './Icon.vue'
 import MessageAttachments from './MessageAttachments.vue'
 import Modal from './Modal.vue'
+import SentReview from './SentReview.vue'
 
 // Follow-ups waiting for the agent, drawn at the top of the composer as on Android. The next
 // message can be sent now; any message opens its actions (send now, edit, pause, remove).
@@ -44,7 +46,7 @@ const chosen = computed(() => props.pending.find(message => message.id === selec
 const editable = (message: ChatMessage) => !props.readOnly && message.status === 'queued' && !message.questionId && message.id !== props.comparisonTaskId
 // A plan request waits for its own turn: it cannot restrict a turn already running.
 const steerable = (message: ChatMessage) => editable(message) && !props.queueOnly && props.working && message.mode !== 'steer' && !message.plan
-const preview = (message: ChatMessage) => message.text || message.attachments?.map(file => file.name).join(', ') || 'Attachments'
+const preview = (message: ChatMessage) => reviewPreview(message.text) || message.attachments?.map(file => file.name).join(', ') || 'Attachments'
 
 function note(message: ChatMessage) {
   if (message.status !== 'queued')
@@ -141,9 +143,13 @@ function then(action: (message: ChatMessage) => void) {
         {{ headline }}
       </p>
       <MessageAttachments v-if="chosen.attachments?.length" :attachments="chosen.attachments" class="mb-2" />
-      <p v-if="chosen.text || !chosen.attachments?.length" class="mb-2! max-h-55 overflow-auto rounded-card bg-variant p-3 text-base whitespace-pre-wrap wrap-anywhere">
-        {{ preview(chosen) }}
-      </p>
+      <div v-if="chosen.text || !chosen.attachments?.length" class="mb-2 max-h-65 overflow-auto rounded-card bg-variant p-3 text-base wrap-anywhere">
+        <SentReview :text="chosen.text">
+          <p class="m-0! whitespace-pre-wrap">
+            {{ preview(chosen) }}
+          </p>
+        </SentReview>
+      </div>
       <button
         v-if="steerable(chosen)"
         type="button"

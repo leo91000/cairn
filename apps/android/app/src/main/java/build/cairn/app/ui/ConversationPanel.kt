@@ -215,7 +215,11 @@ private fun panelPrompts(timeline: List<TimelineEntry>): List<Prompt> =
     timeline.asReversed().mapNotNull { item ->
         val card = item.card ?: return@mapNotNull null
         val message = card.content as? TimelineContent.A ?: return@mapNotNull null
-        Prompt(item.key, card.messageText().trim().ifEmpty { "Pièce jointe" }, message.sentAt)
+        Prompt(
+            item.key,
+            card.messageText().trim().ifEmpty { "Pièce jointe" },
+            message.sentAt,
+        )
     }
 
 /**
@@ -244,6 +248,7 @@ private fun PanelMessages(
             prompts
                 .filter {
                     it.label.contains(term, ignoreCase = true) ||
+                        reviewPreview(it.label).contains(term, ignoreCase = true) ||
                         clock.format(Instant.ofEpochMilli(it.time)).contains(term)
                 }
                 .groupBy { messageDay(it.time, today, zone) }
@@ -373,7 +378,7 @@ private fun MessageRow(prompt: Prompt, clock: DateTimeFormatter, open: () -> Uni
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            prompt.label,
+            remember(prompt.label) { reviewPreview(prompt.label) },
             Modifier.weight(1f),
             style = MaterialTheme.typography.bodyMedium,
             maxLines = 3,

@@ -46,12 +46,14 @@ internal fun CodeReviewScreen(
         val prompts =
             remember(chat.id, chat.messages, timeline) {
                 buildMap {
-                    chat.messages.forEach { if (it.text.isNotBlank()) put(it.id, it.text) }
+                    chat.messages.forEach {
+                        if (it.text.isNotBlank()) put(it.id, reviewPreview(it.text))
+                    }
                     for (entry in timeline) {
                         if (entry.chatId != chat.id) continue
                         val message = entry.content as? TimelineContent.A ?: continue
                         val id = message.messageId ?: continue
-                        if (message.text.isNotBlank()) put(id, message.text)
+                        if (message.text.isNotBlank()) put(id, reviewPreview(message.text))
                     }
                 }
             }
@@ -132,6 +134,10 @@ internal fun CodeReviewScreen(
                             val editor = state.anchor
                             if (editor != null) {
                                 ReviewEditor(state, editor)
+                            } else if (state.notes && state.sent && detail.drafts.isEmpty()) {
+                                Button(close, Modifier.fillMaxWidth()) {
+                                    Text("Retour à la conversation")
+                                }
                             } else if (state.notes) {
                                 Button(
                                     state::send,
@@ -244,9 +250,13 @@ private fun ReviewFiles(
 ) {
     val filter = state.filter
     val collapsed = state.collapsed
+    val unread = state.unreadOnly
+    val readCount = remember(detail.files) { detail.files.count { it.read } }
+    val draftCounts = remember(detail.drafts) { detail.drafts.groupingBy { it.path }.eachCount() }
     val groups =
-        remember(detail.files, filter) {
+        remember(detail.files, filter, unread) {
             detail.files
+                .filterNot { unread && it.read }
                 .filter {
                     it.path.contains(filter.trim(), ignoreCase = true) ||
                         it.oldPath?.contains(filter.trim(), ignoreCase = true) == true
@@ -277,11 +287,31 @@ private fun ReviewFiles(
             }
             if (detail.files.isNotEmpty())
                 SearchField("Filtrer par chemin", filter) { state.filter = it }
-            Text(
-                "${detail.files.count { it.read }} / ${detail.files.size} fichiers lus",
-                Modifier.padding(vertical = 8.dp),
-                color = MaterialTheme.colorScheme.primary,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "$readCount / ${detail.files.size} fichiers lus",
+                    Modifier.weight(1f),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                if (detail.files.isNotEmpty())
+                    FilterChip(
+                        selected = unread,
+                        onClick = { state.unreadOnly = !unread },
+                        label = { Text("Non lus") },
+                    )
+            }
+            if (detail.files.isNotEmpty()) {
+                LinearProgressIndicator(
+                    progress = { readCount.toFloat() / detail.files.size },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (groups.isEmpty())
+                    Text(
+                        if (unread && readCount == detail.files.size) "Tous les fichiers sont lus."
+                        else "Aucun fichier correspondant.",
+                        Modifier.padding(vertical = 12.dp),
+                    )
+            }
         }
         groups.forEach { (folder, files) ->
             val hidden = collapsed[folder] == true && filter.isEmpty()
@@ -308,6 +338,13 @@ private fun ReviewFiles(
                                 file.path.substringAfterLast('/'),
                                 style = MaterialTheme.typography.titleSmall,
                             )
+                            draftCounts[file.path]?.let {
+                                Text(
+                                    "Brouillons · $it",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                             ReviewFileInfo(file)
                         }
                         ReadMark(state, file)
@@ -399,7 +436,10 @@ private fun ReviewDiff(state: CodeReviewState, file: ReviewFile, detail: ReviewD
                     line.oldLine == null -> MaterialTheme.colorScheme.tertiaryContainer
                     else -> Color.Transparent
                 }
-            Row(Modifier.fillMaxWidth().background(tint)) {
+            Row(
+                Modifier.fillMaxWidth().background(tint),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 listOf("old" to line.oldLine, "new" to line.newLine).forEach { (side, number) ->
                     if (number == null) Spacer(Modifier.width(52.dp))
                     else {
@@ -424,11 +464,15 @@ private fun ReviewDiff(state: CodeReviewState, file: ReviewFile, detail: ReviewD
                     }
                 }
                 Text(
-                    (when {
-                        line.newLine == null -> "− "
-                        line.oldLine == null -> "+ "
-                        else -> "  "
-                    }) + line.text,
+                    reviewCode(
+                        file.path,
+                        line.text,
+                        when {
+                            line.newLine == null -> "− "
+                            line.oldLine == null -> "+ "
+                            else -> "  "
+                        },
+                    ),
                     Modifier.weight(1f).padding(vertical = 12.dp),
                     fontFamily = FontFamily.Monospace,
                     style = MaterialTheme.typography.bodySmall,
@@ -451,7 +495,7 @@ private fun ReviewEditor(state: CodeReviewState, target: ReviewAnchor) {
     val side = if (target.side == "old") "Avant" else "Après"
     Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
         Text(
-            target.text,
+            reviewCode(state.path.orEmpty(), target.text),
             fontFamily = FontFamily.Monospace,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -507,7 +551,7 @@ private fun ReviewNotes(state: CodeReviewState, detail: ReviewDetail) {
                     else if (draft.moved)
                         Text("Repositionnée", color = MaterialTheme.colorScheme.primary)
                     Text(
-                        draft.excerpt,
+                        reviewCode(draft.path, draft.excerpt),
                         fontFamily = FontFamily.Monospace,
                         style = MaterialTheme.typography.bodySmall,
                     )
