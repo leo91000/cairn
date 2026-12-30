@@ -568,7 +568,11 @@ for (const size of [100, 1000, 10000]) {
       record('draft', await measure(page, nav('/chats'), { selector: 'textarea[aria-label="Message"]:enabled', path: '/chats' }))
       record('rules', await measure(page, nav('/rules'), { selector: '[data-testid=rules]', text: 'No rules yet' }))
       record('settings', await measure(page, nav('/settings'), { selector: 'main h2', text: 'Account' }))
+
+      // Settings returns to Rules, whose list replaces the Fil in the sidebar.
       await page.locator(nav('back-to-cairn')).click()
+      await expect(page.getByTestId('rules')).toBeVisible()
+      await page.locator(nav('/')).click()
       await expect(list).toBeVisible()
     }
 
