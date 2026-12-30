@@ -1,4 +1,4 @@
-import type { ChatDetail } from '../../packages/contracts/chats'
+import type { ChatDetail, ChatWakeup } from '../../packages/contracts/chats'
 import type {
   Agent,
   ChatEvent,
@@ -64,6 +64,8 @@ export class NativeFixture {
   queueChat = (input: { agentId?: string, projectId?: string }, title: string, text: string): ChatDetail => this.call('queueChat', input, title, text)
 
   seedConversations = (count: number) => this.call('seedConversations', count)
+
+  seedPausedWait = (chatId: string, title: string, wakeup: ChatWakeup) => this.call('seedPausedWait', chatId, title, wakeup)
 
   /** An existing conversation owns the synthetic execution used to seed timeline and artifacts. */
   chatRun = (chatId: string, title: string): ConversationExecution => this.call('chatRun', chatId, title)

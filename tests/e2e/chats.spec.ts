@@ -1171,6 +1171,8 @@ test('starts project chats, steers, edits the queue and preserves a compact mobi
   await page.getByRole('button', { name: 'Conversation panel', exact: true }).click()
   await expect(page.getByTestId('conversation-panel').locator('.avatar-orbit')).toHaveCount(1)
   await page.getByRole('button', { name: 'Close conversation panel' }).click()
+  // Closing the desktop panel moves the queue button. Let the workspace settle before clicking it.
+  await page.locator('.chat-workspace').evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)))
   await expect(page.getByTestId('agent-actions').filter({ hasText: 'Followed the run' })).toHaveCount(0)
   await expect(page.locator('.activity-message').filter({ hasText: 'Review our component architecture' })).toBeVisible()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Add a regression test for the composer')

@@ -89,6 +89,19 @@ async fn main() -> Result<()> {
                 _ => service.chat_detail(string(0)).await?,
             }
         }
+        "seedPausedWait" => {
+            let chat_id = string(0).to_owned();
+            let title = string(1).to_owned();
+            let wakeup: cairn_contracts::ChatWakeup = serde_json::from_value(arg(2))?;
+
+            // Use one native writer transaction. The scheduler must see the pause,
+            // accepted resume and stopped turn together, even under contention.
+            let store = Store::open(&config.data_dir)?;
+            store
+                .transaction(move |db| seed_paused_wait(db, &chat_id, &title, &wakeup))
+                .await?;
+            Value::Null
+        }
         "vault" => {
             let store = initialize(async || Store::open(&config.data_dir)).await?;
             Vault::new(store, &config.data_dir)?
@@ -414,6 +427,56 @@ async fn main() -> Result<()> {
     };
     println!("{}", json!({ "result": result }));
     Ok(())
+}
+
+fn seed_paused_wait(
+    db: &Db<'_>,
+    chat_id: &str,
+    title: &str,
+    wakeup: &cairn_contracts::ChatWakeup,
+) -> Result<()> {
+    let mut chat = db
+        .conversation(chat_id)?
+        .ok_or_else(|| Error::bad("Fixture conversation not found."))?;
+    let agent = db
+        .agent_snapshot(&chat.agent_id)?
+        .ok_or_else(|| Error::bad("Fixture agent not found."))?;
+    let now = cairn_installation::config::now();
+    db.add_run_fixture(&json!({
+        "chatId": chat_id,
+        "status": "cancelled",
+        "createdAt": now,
+        "finishedAt": now,
+        "snapshot": { "agent": agent, "task": { "name": title }, "project": null },
+        "chatExecution": {
+            "messageId": wakeup.message_id,
+            "text": title,
+            "attachments": [],
+            "recovery": false
+        }
+    }))?;
+
+    chat.paused = true;
+    chat.wakeup = Some(wakeup.clone());
+    db.save_conversation(&chat)?;
+    db.set(
+        &format!("wait-takeover:{chat_id}"),
+        &json!({
+            "wakeupId": wakeup.id,
+            "runId": chat_id,
+            "turnId": wakeup.message_id,
+            "requestedAt": now,
+            "observation": { "state": "completed", "type": "time", "wakeAt": wakeup.wake_at }
+        }),
+        None,
+    )?;
+
+    db.event(
+        chat_id,
+        &EventKind::from_adapter("chat.sleep"),
+        &wakeup.reason,
+        Some(&serde_json::to_value(wakeup)?),
+    )
 }
 
 // Startup's schema transaction can lose its WAL read snapshot to the real worker.
