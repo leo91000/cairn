@@ -7,6 +7,8 @@ original, then insert it in the draft. Sending the message is a separate action.
 A recording cannot become a questionnaire answer. If you switch conversations,
 return to the original draft to review it. Discard the clip to start again.
 
+![Review a French transcript, restore the original or insert it into the draft](screenshots/dictation/review.png)
+
 On the web, opening a dialog such as a private fill request stops the microphone.
 Any transcription stays with the original conversation for review.
 
@@ -116,3 +118,5 @@ enters the send path after editing. Review the result and confirm it covers
 every sensitive pixel. Editing cannot recall an image previously sent.
 Compare two draft images and add comments before sending. A comparison does
 not publish an artifact or give the recipient Live control.
+
+![Highlight a button in a historical Live capture and comment before attaching it](screenshots/dictation/live-selection.png)
