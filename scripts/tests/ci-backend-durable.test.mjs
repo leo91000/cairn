@@ -494,6 +494,12 @@ for (const mode of ['hang', 'periodic-hang', 'finished-hang']) {
 it('retains remote receipts when the foreground parent is killed, with fixture-owned descendants cleaned separately', async (t) => {
   const f = fixture(t)
   const module = fileURLToPath(new URL('../ci/ci-backend-durable.mjs', import.meta.url))
+  // Start after the old two-second setup window and request a checkpoint
+  // immediately. If it precedes containment, the workload can only appear
+  // in the next checkpoint, one second later.
+  const workerStartupMs = 2100
+  const uploadMs = 1000
+  const checkpointMs = 1000
   const worker = path.join(f.root, 'worker.mjs')
   writeFileSync(worker, `
     import {artifactPublisher,runDurableBackend} from ${JSON.stringify(module)};
@@ -503,39 +509,56 @@ it('retains remote receipts when the foreground parent is killed, with fixture-o
       args: ['-e', 'setInterval(()=>{},1000)'],
       env: {},
       receipt: { ...f.receipt, clock: { jobId: 123, startedAt: Date.now() - 27 * 60000 } },
-      firstCheckpointMs: 30,
-      checkpointMs: 1000,
+      firstCheckpointMs: 1,
+      checkpointMs,
       observeOptions: { sampleMs: 20, graceMs: 30 },
     })};
     const publisher=${JSON.stringify({
       uploader: f.uploader,
       directory: f.directory,
       env: f.env,
-      uploadMs: 1000,
+      uploadMs,
     })};
     publisher.env.CI_JOB_STARTED_AT=options.receipt.clock.startedAt/1000;
     options.publish=artifactPublisher(publisher);
+    await new Promise(resolve=>setTimeout(resolve,${workerStartupMs}));
     process.exitCode=await runDurableBackend(options);
   `)
   const parent = spawn(process.execPath, [worker], { stdio: 'ignore' })
   const closed = new Promise(resolve => parent.once('close', (code, signal) => resolve({ code, signal })))
+
+  function committedWorkload(receipts) {
+    const periodic = receipts.filter(item => item.acquisition === 'periodic')
+    const samples = periodic.flatMap(item => item.proof.samples)
+    return samples.find(({ processes }) => {
+      const leader = processes.find(item => item.parent === parent.pid)
+      return leader && processes.some(item => item.parent === leader.pid)
+    })?.processes
+  }
+
   let owned = []
   await withCleanup(async () => {
-    const until = Date.now() + 2000
-    while (Date.now() < until) {
-      const receipts = committed(f.sink)
-      owned = receipts.flatMap(item => item.proof.samples).flatMap(sample => sample.processes)
-      if (receipts.some(item => item.acquisition === 'periodic') && owned.length >= 2)
+    // Allow worker startup, containment, the startup upload and two
+    // periodic uploads. Only a committed sample proves both identities.
+    const readinessMs = workerStartupMs + 2000 + 3 * uploadMs + checkpointMs
+    const until = Date.now() + readinessMs
+    while (Date.now() < until && parent.exitCode === null && parent.signalCode === null) {
+      const workload = committedWorkload(committed(f.sink))
+      if (workload) {
+        owned = workload
         break
+      }
+
       await delay(10)
     }
 
-    assert.ok(owned.length >= 2)
+    assert.ok(owned.length >= 2, 'No committed checkpoint contains the leader and workload')
+    assert.ok(owned.every(item => isLive(item)))
     parent.kill('SIGKILL')
     assert.deepEqual(await closed, { code: null, signal: 'SIGKILL' })
     const receipts = committed(f.sink)
     assert.equal(receipts[0].candidate, f.receipt.candidate)
-    assert.ok(receipts.some(item => item.acquisition === 'periodic'))
+    assert.deepEqual(committedWorkload(receipts), owned)
     assert.ok(!receipts.some(item => item.acquisition === 'finished'))
   }, async () => {
     parent.kill('SIGKILL')
