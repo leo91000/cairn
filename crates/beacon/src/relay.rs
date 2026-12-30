@@ -65,6 +65,7 @@ struct Pending {
 
 struct Command {
     request: ApiRequest,
+    tracks_access: bool,
     pending: Pending,
 }
 
@@ -106,6 +107,16 @@ impl Tunnel {
     fn access_generation(&self, account: &str) -> u64 {
         let access = self.access.lock().unwrap();
         access.generations.get(account).copied().unwrap_or(0)
+    }
+
+    fn request_active(&self, id: &str) -> bool {
+        let access = self.access.lock().unwrap();
+        access.streams.get(id).is_some_and(|request| {
+            !*request.revoked.borrow()
+                && request
+                    .expires_at
+                    .is_none_or(|deadline| deadline > tokio::time::Instant::now())
+        })
     }
 
     fn access_revoked(&self, account: &str, generation: u64) -> bool {
@@ -664,9 +675,7 @@ async fn serve_socket(
                     break;
                 };
                 let access_revoked = tunnel.access_revoked(&command.pending.account, command.pending.access_generation)
-                    || command.pending.stream.is_some()
-                    && !tunnel.access.lock().unwrap().streams.get(&command.request.id)
-                        .is_some_and(|stream| !*stream.revoked.borrow());
+                    || (command.tracks_access && !tunnel.request_active(&command.request.id));
                 if access_revoked {
                     if let Some(reply) = command.pending.reply.take() {
                         let _ = reply.send(ApiResponse {
@@ -1514,7 +1523,21 @@ async fn send(
     let id = api_request.id.clone();
     let finished = Arc::new(AtomicBool::new(false));
     let (chunks, receiver) = mpsc::channel(1);
-    let browser = if streaming {
+    // Dictation is a finite JSON exchange. Bind it to the originating login
+    // using the same cancellation registry as streams, without stream framing,
+    // credit or capacity. An account check alone cannot distinguish devices.
+    let route = target
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let dictation = browser_session.is_some()
+        && route
+            .strip_prefix("/api/chats/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(chat, action)| !chat.is_empty() && action == "dictation");
+    let tracks_access = streaming || dictation;
+    let browser = if tracks_access {
         let (revoked, revocation) = watch::channel(false);
         let mut access = tunnel.access.lock().unwrap();
         if *access.generations.get(&account).unwrap_or(&0) != access_generation
@@ -1547,7 +1570,7 @@ async fn send(
         None
     };
     // Register before checking again: logout during an upload either sees the
-    // registered stream or removes the persisted session before this check.
+    // registered request or removes the persisted session before this check.
     if let Some(session) = browser_session {
         let checked_at = tokio::time::Instant::now();
         let current: Option<(i64,)> = query_as(
@@ -1573,6 +1596,7 @@ async fn send(
         .commands
         .try_send(Command {
             request: api_request,
+            tracks_access,
             pending: Pending {
                 account: pending_account,
                 access_generation,
@@ -1594,7 +1618,19 @@ async fn send(
             )
         })?;
     let response =
-        installation_response_with_timeout(response, service.relay.request_timeout()).await?;
+        installation_response_with_timeout(response, service.relay.request_timeout()).await;
+    // A reply can win the socket race with Cancel. Check the registration
+    // before releasing any transcript, including on the expiry boundary.
+    if dictation && *tunnel.stop.borrow() {
+        return Err(unavailable());
+    }
+    if dictation && !tunnel.request_active(&id) {
+        return Err(ApiError::Http(
+            StatusCode::UNAUTHORIZED,
+            "Session expired. Please sign in again.",
+        ));
+    }
+    let response = response?;
     let status = StatusCode::from_u16(response.status)
         .map_err(|_| ApiError::Http(StatusCode::BAD_GATEWAY, "Invalid installation response"))?;
     let is_stream = streaming && response.body.is_empty();

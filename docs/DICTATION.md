@@ -77,7 +77,10 @@ No temporary audio file, journal entry or transcript cache is created by
 dictation. A node administrator can observe data processed on that host.
 
 The service rechecks permissions, conversation lifecycle and node eligibility
-before forwarding and before returning text, and during inference. Cancellation
+before forwarding and before returning text, and during inference. The Beacon
+relay binds pending dictation to the originating login. Revoking that session
+or reaching its expiry cancels the request and suppresses late replies.
+Cancellation
 is best effort across a disconnected network. It cannot retract audio already
 delivered. Clients discard late results and the remote decoder checks its call
 is still live each second. An interrupted or expired call cannot silently retry
