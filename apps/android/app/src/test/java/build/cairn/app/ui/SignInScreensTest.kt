@@ -10,6 +10,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.height
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.testing.WorkManagerTestInitHelper
 import build.cairn.app.data.*
@@ -17,6 +18,7 @@ import build.cairn.app.initializeSynchronousWorkManager
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.launch
 import okhttp3.mockwebserver.*
 import org.junit.After
 import org.junit.Assert.*
@@ -415,6 +417,14 @@ class SignInScreensTest {
             until { !vm.state.value.busy }
             compose.onNodeWithText("Associer GitHub").performScrollTo().performClick()
             until { credentials.opened.size == 1 }
+
+            // An empty installation refresh must leave the pending GitHub link cancellable.
+            val refresh = compose.runOnIdle {
+                vm.viewModelScope.launch { vm.refreshInstallations() }
+            }
+            until { refresh.isCompleted }
+            assertFalse(refresh.isCancelled)
+
             compose.onNodeWithText("Créer une passkey").assertIsNotEnabled()
             compose.onNodeWithText("Confirmer mon identité").assertIsNotEnabled()
             compose.onNodeWithText("Annuler la connexion").performScrollTo().performClick()

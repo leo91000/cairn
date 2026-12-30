@@ -1232,6 +1232,9 @@ internal constructor(
         val selected = installations.find { it.id == previous?.id }
         mutable.update { it.copy(session = it.session.copy(installations = installations)) }
 
+        // Reopening an already empty account would discard a pending sign-in or access notice.
+        if (previous == null && installations.isEmpty()) return
+
         when {
             selected == null || selected.role != previous?.role -> openAccount(state.value.session)
             else -> {
