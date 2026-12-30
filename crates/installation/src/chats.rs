@@ -811,10 +811,36 @@ fn validate_speed(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result
 }
 
 fn validate_steer(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<()> {
+    let run = db.run(&chat.id)?;
+    let agent = match &run {
+        Some(run) => run["snapshot"]["agent"].clone(),
+        None => required(
+            db.agent_snapshot(&chat.agent_id)?,
+            "This agent is no longer available.",
+        )?,
+    };
+    if agent["provider"] == "acp" || message.provider == "acp" {
+        crate::coding_agent::catalog::validate_change(&agent, &message.provider, &message.model)?;
+        let model = if message.model.is_empty() {
+            text(&agent, "model")
+        } else {
+            &message.model
+        };
+        crate::coding_agent::catalog::validate_model(db, model)?;
+        if !message.reasoning.is_empty()
+            || !message.speed.is_empty()
+            || steering_requested(db, message)?
+            || message.plan
+        {
+            return Err(Error::bad(
+                "ACP supports ordinary queued messages. Plan, steering, speed and reasoning are unavailable.",
+            ));
+        }
+    }
     if !steering_requested(db, message)? {
         return Ok(());
     }
-    let Some(run) = db.run(&chat.id)? else {
+    let Some(run) = run else {
         return Ok(());
     };
     if !can_join_current_turn(db, &run)? {
@@ -1030,7 +1056,7 @@ fn can_steer(
 ) -> Result<bool> {
     use crate::worker::progress::Phase;
 
-    if chat.paused {
+    if chat.paused || message_provider(db, chat, message)? == "acp" {
         return Ok(false);
     }
     let wait_for_start = delivery == Delivery::SteerWhenReady;
@@ -1094,6 +1120,7 @@ fn can_steer(
         // provider. Claude announces side question availability (even false)
         // at session initialization instead of emitting turn.started.
         let started = match provider {
+            Provider::Acp => false,
             Provider::Claude => run["sideQuestions"].is_boolean(),
             Provider::Codex | Provider::Opencode | Provider::Antigravity => {
                 continuation::latest_turn_boundary(db, &chat.id)?.is_some_and(|(_, kind, at)| {
@@ -1436,7 +1463,7 @@ pub(crate) fn edit_as(
     if let Some(run) = db.run(&chat.id)?
         && run["chatExecution"]["messageId"] == current.id
         && (run["chatMessageDigest"].is_string()
-            || Provider::of_run(&run).ok() == Some(Provider::Antigravity))
+            || Provider::of_run(&run).is_ok_and(Provider::uses_acp_receipts))
     {
         // Reusing an ID or reverting an edit does not restore the execution
         // that froze the earlier input and its writer.

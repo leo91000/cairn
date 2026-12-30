@@ -541,6 +541,19 @@ describe('observed conversation turns', () => {
     expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
   })
 
+  it('only reports the ACP family for a turn on a named instance', async () => {
+    const { sdk, runtime } = setup()
+    runtime.turnSent(run.chatId, 'private-message')
+    runtime.observeTurn({
+      ...run,
+      provider: 'acp',
+      status: 'failed',
+      snapshot: { agent: { provider: 'acp', model: 'private-instance/private-model' } } as ConversationExecution['snapshot'],
+    })
+    await vi.waitFor(() => expect(sdk.capture).toHaveBeenCalledWith('conversation_run_finished', expect.objectContaining({ coding_agent: 'acp' })))
+    expect(JSON.stringify(sdk.capture.mock.calls)).not.toContain('private')
+  })
+
   it.each([
     { firstTextMs: 'private value' },
     { queueMs: -1 },

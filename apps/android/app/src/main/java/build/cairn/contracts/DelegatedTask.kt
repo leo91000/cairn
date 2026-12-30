@@ -31,7 +31,7 @@ data class DelegatedTask(
         require(Regex("^(active|deleted|purging)\$").containsMatchIn(lifecycle))
         require(pendingQuestions >= 0L)
         provider?.let {
-            require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
+            require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(it))
         }
         require(
             Regex("^(idle|queued|running|waiting|succeeded|failed|cancelled|interrupted)\$")

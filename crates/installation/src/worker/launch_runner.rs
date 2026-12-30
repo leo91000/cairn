@@ -251,7 +251,7 @@ impl Execution<'_> {
             Event, RESUME_ATTACHMENTS_UNAVAILABLE, RESUME_DEADLINE_ELAPSED,
             RESUME_PAUSED_BY_STORAGE, RESUME_STAGING_FAILED, Request,
         };
-        let antigravity = self.provider == Provider::Antigravity;
+        let antigravity = self.provider.uses_acp_receipts();
         if antigravity && self.cancel.is_cancelled() {
             return Err(Error::conflict("Execution stopped before launch."));
         }
@@ -847,6 +847,11 @@ impl Execution<'_> {
     ) -> Result<Value> {
         let s = self.s;
         let adapter = self.provider.adapter();
+        if self.provider == Provider::Acp
+            && (!workspace.isolated() || workspace.prepared["backend"] != "firecracker")
+        {
+            return Err(Error::bad("ACP requires a configured Firecracker node."));
+        }
         self.prepare_chat_inputs().await?;
         let mut run = crate::plugins::agents::with_instructions(s, self.run).await;
         if run["waitInputId"].is_string() {
@@ -920,7 +925,7 @@ impl Execution<'_> {
             chat["codexRequireSavedInput"] = true.into();
         }
 
-        if self.provider == Provider::Antigravity {
+        if self.provider.uses_acp_receipts() {
             self.checkpoint
                 .read(|saved| saved.authorize_antigravity_input(&mut chat, resume.is_some()))
                 .await?;
@@ -1472,7 +1477,7 @@ impl Execution<'_> {
             Provider::Codex if workspace.prepared["backend"] == "firecracker" => {
                 (controller_turn.cloned(), None)
             }
-            Provider::Antigravity => (None, controller_turn.cloned()),
+            Provider::Antigravity | Provider::Acp => (None, controller_turn.cloned()),
             _ => (None, None),
         };
         let launched_turn = if paid_retry {
@@ -1676,7 +1681,7 @@ impl Execution<'_> {
             previously_launched: self.checkpoint.read(RunCheckpoint::launched).await,
             // The local chat wrapper and both runner protocols emit this
             // adapter's normalized events for Antigravity executions.
-            antigravity_adapter: self.provider == Provider::Antigravity,
+            antigravity_adapter: self.provider.uses_acp_receipts(),
         };
         let native = launch.native;
         let mut delivery = launch.delivery;
@@ -1706,7 +1711,7 @@ impl Execution<'_> {
         let controller_turn = workspace.env.get("CAIRN_PROVIDER_TURN");
         let observe_retained_native = self.retained && native.is_some();
         let retained_stop = if self.retained
-            && self.provider == Provider::Antigravity
+            && self.provider.uses_acp_receipts()
             && let Some(turn) = controller_turn
         {
             crate::validation::uuid(turn)?;
@@ -1743,7 +1748,7 @@ impl Execution<'_> {
         if retained_stop.is_some() || observe_retained_native {
             relay_env.insert(crate::runner::RETAINED_TURN_RELAY_ENV.into(), "1".into());
         }
-        if self.provider == Provider::Antigravity && workspace.isolated() {
+        if self.provider.uses_acp_receipts() && workspace.isolated() {
             relay_env.insert(
                 crate::runner::MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV.into(),
                 "1".into(),

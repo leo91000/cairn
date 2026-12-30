@@ -45,15 +45,35 @@ test.beforeAll(async () => {
                 })
                 await nextTick()
               }
-              const model = ref('auto/ling-3-1-flash-free')
+              const params = new URLSearchParams(location.search)
+              const acp = params.has('acp')
+              const variant = params.get('variant')
+              if (acp) {
+                for (const catalog of Object.values(modelCatalogs)) {
+                  catalog.checkConnection = async () => {}
+                  catalog.connection.loaded = true
+                  catalog.catalog.connected = true
+                }
+                Object.assign(modelCatalogs.acp.catalog, {
+                  loaded: true,
+                  models: [
+                    { model: 'first/alpha', displayName: 'Work · Alpha', description: 'Gemini CLI · 0.74.1 · Firecracker · YOLO' },
+                    { model: 'first/beta', displayName: 'Work · Beta', description: 'Gemini CLI · 0.74.1 · Firecracker · YOLO' },
+                    { model: 'second/alpha', displayName: 'Home · Alpha', description: 'Vibe · 3.2.9 · Firecracker · YOLO' }
+                  ]
+                })
+              }
+              const model = ref(acp ? '' : 'auto/ling-3-1-flash-free')
               const reasoning = ref('')
               createApp({ render: () => h(AssistantPicker, {
-                provider: 'opencode',
+                provider: acp ? 'acp' : 'opencode',
+                inherit: acp && variant === 'pill',
+                defaultModel: acp && variant === 'pill' ? 'first/alpha' : '',
                 model: model.value,
                 'onUpdate:model': value => model.value = value,
                 reasoning: reasoning.value,
                 'onUpdate:reasoning': value => reasoning.value = value,
-                variant: new URLSearchParams(location.search).get('variant')
+                variant
               }) }).mount('#app')
             </script>`)
           response.setHeader('Content-Type', 'text/html')
@@ -69,6 +89,29 @@ test.beforeAll(async () => {
 
 test.afterAll(async () => {
   await server?.close()
+})
+
+test('ACP requires an explicit instance in the editor and limits chat choices to that instance', async ({ page }) => {
+  const picker = page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })
+  const dialog = page.getByRole('dialog', { name: 'Agent & model' })
+  await page.goto(`${origin}assistant-picker-fixture?variant=field&acp`)
+  await expect(picker).toHaveAccessibleName(/Choose an instance and model/)
+  await picker.click()
+  await expect(dialog.getByRole('radiogroup', { name: 'Reasoning' })).toHaveCount(0)
+  await expect(dialog.getByRole('radio', { name: 'Work · Alpha' })).toHaveAttribute('aria-checked', 'false')
+  await expect(dialog.getByRole('radio', { name: 'Home · Alpha' })).toHaveAccessibleDescription(/Vibe · 3.2.9/)
+  await dialog.getByRole('radio', { name: 'Home · Alpha' }).click()
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(picker).toHaveAccessibleName(/Home · Alpha/)
+
+  await page.goto(`${origin}assistant-picker-fixture?variant=pill&acp`)
+  await picker.click()
+  await expect(dialog.getByRole('radiogroup', { name: 'Coding agent' }).getByRole('radio')).toHaveCount(1)
+  await expect(dialog.getByRole('radio', { name: 'Work · Alpha' })).toHaveAttribute('aria-checked', 'true')
+  await expect(dialog.getByRole('radio', { name: 'Home · Alpha' })).toHaveCount(0)
+  await dialog.getByRole('radio', { name: 'Work · Beta' }).click()
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(picker).toHaveAccessibleName(/Work · Beta/)
 })
 
 for (const variant of ['pill', 'field']) {

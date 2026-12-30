@@ -119,6 +119,8 @@ const note = computed(() => {
   const { usage, state } = props.account
   if (state === 'pending')
     return 'Finish signing in to see this account’s usage.'
+  if (props.account.provider === 'acp')
+    return 'Check usage with the provider of this ACP instance.'
   if (props.account.provider === 'antigravity') {
     if (props.account.modelProvider === 'google')
       return quotaNotice.value || quotaPrerequisite.value || 'Use Check usage now in Connections to check this Google account’s quota.'
@@ -161,6 +163,17 @@ const note = computed(() => {
         <UiAlert>{{ (!removing && accounts.error.value) || account.error || 'Reconnect this account to keep using it.' }}</UiAlert>
       </div>
 
+      <section v-if="account.provider === 'acp'" class="border-b border-line px-6.5 py-5 phone:px-5">
+        <h3 class="mb-2 text-sm! font-bold!">
+          ACP instance
+        </h3>
+        <p class="text-sm wrap-anywhere">
+          {{ account.modelProviderName || account.modelProvider }}
+        </p>
+        <p class="mt-2 text-xs text-muted">
+          To change the engine or version, add another instance and select it in the agent’s model settings. Existing conversations stay on this instance.
+        </p>
+      </section>
       <section class="border-b border-line px-6.5 py-5 phone:px-5" aria-labelledby="account-usage">
         <h3 id="account-usage" class="mb-3.5 text-sm! font-bold!">
           Usage left
@@ -319,7 +332,12 @@ const note = computed(() => {
     @close="cancelRemoval"
   >
     <div class="grid gap-4 p-6">
-      <p>Its saved credentials are deleted from this server. Runs that use {{ provider.label }} will use your other accounts.</p>
+      <p v-if="account.provider === 'acp'">
+        This deletes the saved key. Conversations pinned to this instance can no longer run. To stop new runs temporarily, pause the account instead.
+      </p>
+      <p v-else>
+        Its saved credentials are deleted from this server. Runs that use {{ provider.label }} will use your other accounts.
+      </p>
       <UiAlert v-if="accounts.error.value">
         {{ accounts.error.value }}
       </UiAlert>

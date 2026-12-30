@@ -47,10 +47,12 @@ pub(crate) async fn record_unregistered_turn(
     plan: &serde_json::Value,
     expected: Option<&str>,
 ) {
-    if plan["chat"]["provider"] == "antigravity"
-        && let Some(turn) = plan["turnId"]
-            .as_str()
-            .filter(|turn| crate::validation::uuid(turn).is_ok())
+    if matches!(
+        plan["chat"]["provider"].as_str(),
+        Some("antigravity" | "acp")
+    ) && let Some(turn) = plan["turnId"]
+        .as_str()
+        .filter(|turn| crate::validation::uuid(turn).is_ok())
         && expected.is_none_or(|expected| expected == turn)
     {
         record_unstarted_turn(path, turn).await;
@@ -498,11 +500,12 @@ impl Control {
     async fn drain_antigravity_stop(&self, expected: Option<&str>) -> Option<StoppedTurn> {
         let turn = {
             let mut state = self.state.lock().await;
-            if !state
-                .canonical_plan
-                .as_ref()
-                .is_some_and(|plan| plan["chat"]["provider"] == "antigravity")
-            {
+            if !state.canonical_plan.as_ref().is_some_and(|plan| {
+                matches!(
+                    plan["chat"]["provider"].as_str(),
+                    Some("antigravity" | "acp")
+                )
+            }) {
                 return None;
             }
             state.stopping = true;

@@ -152,7 +152,11 @@ impl<W: AsyncWrite + Unpin> Client<W> {
                 "initialize",
                 json!({
                     "protocolVersion": 1,
-                    "clientInfo": { "name": "cairn", "title": "Cairn" },
+                    "clientInfo": {
+                        "name": "cairn",
+                        "title": "Cairn",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
                     "clientCapabilities": client_capabilities,
                 }),
             )

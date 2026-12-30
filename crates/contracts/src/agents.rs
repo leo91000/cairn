@@ -20,6 +20,7 @@ pub enum AgentProvider {
     Claude,
     Opencode,
     Antigravity,
+    Acp,
 }
 
 /// Relational permission view: null is the explicit wildcard, distinct from an
@@ -137,7 +138,7 @@ pub struct AgentFallback {
     #[serde(deserialize_with = "stated")]
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     pub provider: Option<AgentProvider>,
     /// Empty for the coding agent's own default.
@@ -158,7 +159,7 @@ pub struct AgentSettings {
     #[schemars(length(min = 1, max = 100))]
     pub name: String,
     #[serde(default)]
-    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity|acp)$"))]
     pub provider: AgentProvider,
     #[serde(default)]
     #[schemars(length(max = 500))]

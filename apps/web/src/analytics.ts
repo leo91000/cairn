@@ -707,7 +707,7 @@ export function createAnalyticsRuntime(options: AnalyticsRuntimeOptions = {}) {
     turn.finished = true
 
     const provider = run.provider ?? run.snapshot?.agent?.provider
-    const codingAgent = provider && ['claude', 'codex', 'opencode', 'antigravity'].includes(provider) ? provider : 'unknown'
+    const codingAgent = provider && ['claude', 'codex', 'opencode', 'antigravity', 'acp'].includes(provider) ? provider : 'unknown'
     const timing = validatedTiming(run.turnTiming)
     if (timing?.firstTextMs != null) {
       track('conversation_first_response_received', {

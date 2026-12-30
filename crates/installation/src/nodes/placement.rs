@@ -264,6 +264,11 @@ impl<'a> Request<'a> {
         // Windows nodes have no Antigravity engine and cannot protect a
         // read-only workspace.
         let agent = &run["snapshot"]["agent"];
+        if !crate::coding_agent::catalog::compatible_node(run, node)
+            || (agent["provider"] == "acp" && local_unconfigured)
+        {
+            return false;
+        }
         if node["capabilities"]["os"] == "windows"
             && (agent["provider"] == "antigravity"
                 || crate::execution::Sandbox::is_read_only(&policy(agent)["sandbox"]))
@@ -3098,6 +3103,29 @@ mod preparation_measurements;
 mod tests {
     use super::*;
     use crate::node_fixture::DbNodeFixture;
+
+    #[test]
+    fn acp_requires_a_qualified_guest_target() {
+        let access = json!({ "backend": "firecracker", "nodes": null, "sandbox": "yolo" });
+        let run = json!({
+            "isolated": true,
+            "snapshot": { "agent": { "provider": "acp", "access": access } },
+        });
+        let request = Request::new(&run, &access, &Value::Null);
+        for (os, arch, backend, expected) in [
+            ("linux", "x86_64", "firecracker", true),
+            ("linux", "aarch64", "firecracker", false),
+            ("linux", "", "firecracker", false),
+            ("windows", "x86_64", "firecracker", false),
+            ("linux", "x86_64", "native", false),
+        ] {
+            let node = json!({
+                "id": "node",
+                "capabilities": { "os": os, "arch": arch, "backend": backend }
+            });
+            assert_eq!(request.allowed_destination(&node, true), expected);
+        }
+    }
 
     #[test]
     fn windows_nodes_only_receive_runs_they_support() {

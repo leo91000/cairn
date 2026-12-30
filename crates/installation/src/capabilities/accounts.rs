@@ -10,7 +10,7 @@ use cairn_contracts::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const ACCOUNT_DESCRIPTION: &str = "Read model catalogs (including reasoning levels, routes and Codex service tiers), connection progress, account metadata and usage, or manage account settings/order with account policies. Refreshing credentials/usage, connecting, replacing credentials, submitting codes, cancelling sign-in and deleting credentials require an authenticated human owner; an installation grant is not human proof. Agents never receive sign-in challenges or credentials.";
+const ACCOUNT_DESCRIPTION: &str = "For ACP, list owner-authorized profile revisions and use the exact instance/model ID from list_models with a Firecracker YOLO agent. Only human owners can prepare an instance and connect its key. Read model catalogs (including reasoning levels, routes and Codex service tiers), connection progress, account metadata and usage, or manage account settings/order with account policies. Refreshing credentials/usage, connecting, replacing credentials, submitting codes, cancelling sign-in and deleting credentials require an authenticated human owner; an installation grant is not human proof. Agents never receive sign-in challenges or credentials.";
 
 crate::capabilities::operations! {
     AccountOperation, AccountOperationId, ACCOUNT_OPERATIONS, account_operation;

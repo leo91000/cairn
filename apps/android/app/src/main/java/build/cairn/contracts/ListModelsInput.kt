@@ -11,6 +11,6 @@ data class ListModelsInput(
     val provider: String = "codex",
 ) {
     init {
-        require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(provider))
+        require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(provider))
     }
 }

@@ -617,7 +617,7 @@ async fn opening_metadata_never_loads_patch_bodies_and_pages_have_exact_offsets(
 }
 
 #[test]
-fn upgrade_from_schema_52_preserves_conversations() {
+fn upgrade_from_schema_53_preserves_conversations() {
     let root = tempfile::tempdir().unwrap();
     drop(Store::open(root.path()).unwrap());
     let file = root.path().join("manager.db");
@@ -626,7 +626,7 @@ fn upgrade_from_schema_52_preserves_conversations() {
     connection
         .execute_batch(
             "DROP TABLE review_baselines; DROP TABLE review_files; DROP TABLE review_batches; DROP TABLE review_marks;
-         DROP TABLE review_revisions; PRAGMA user_version=52;",
+         DROP TABLE review_revisions; PRAGMA user_version=53;",
         )
         .unwrap();
     drop(connection);

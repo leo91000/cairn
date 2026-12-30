@@ -32,7 +32,7 @@ import UiSwitch from './UiSwitch.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
 // Per node: may the agent run there, and may it reserve the node exclusively.
-const props = defineProps<{ nodes: ExecutionNode[], agentId?: string }>()
+const props = defineProps<{ nodes: ExecutionNode[], agentId?: string, firecrackerOnly?: boolean }>()
 const access = defineModel<AgentAccess>('access', { required: true })
 // Nodes the agent may reserve exclusively, a live grant kept beside `access`.
 const exclusiveNodes = defineModel<string[]>('exclusiveNodes', { required: true })
@@ -52,6 +52,7 @@ const query = ref('')
 const selectedOnly = ref(false)
 const unavailableOnly = ref(false)
 const backend = computed(() => backendOf(access.value))
+const backends = computed(() => backendOptions.map(option => ({ ...option, disabled: props.firecrackerOnly && option.value !== 'firecracker' })))
 // Automatic placement offers both execution kinds within the agent's grants.
 const available = computed(() => nodesFor(props.nodes, backend.value))
 const searchable = computed(() => available.value.length >= 8)
@@ -208,7 +209,10 @@ function setExclusive(node: string, on: boolean) {
 <template>
   <div class="grid min-w-0 gap-5">
     <div class="grid gap-2">
-      <VirtualSelect v-model="backendChoice" label="Agent execution backend" :options="[...backendOptions]" />
+      <VirtualSelect v-model="backendChoice" label="Agent execution backend" :options="backends" />
+      <p v-if="firecrackerOnly" class="text-xs text-muted">
+        ACP requires a Linux x86-64 Firecracker VM. After changing the backend, select the machines this agent can use.
+      </p>
       <div v-if="backend !== 'firecracker'" class="flex min-w-0 items-center gap-1 rounded-xl bg-power-surface px-5 py-2.5 text-xs text-power" role="note">
         <p>Native machines have weaker isolation than a VM.</p>
         <UiHelp about="native machines" :text="nativeHelp" />

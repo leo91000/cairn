@@ -968,7 +968,7 @@ const targetReady = computed(() => {
 const canSend = computed(() => targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
   && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
-const steerBlocked = computed(() => planning.value && !detail.value?.execution?.chatExecution?.plan)
+const steerBlocked = computed(() => currentProvider.value === 'acp' || (planning.value && !detail.value?.execution?.chatExecution?.plan))
 // The running turn keeps its coding agent, model, reasoning and speed: a message changing them
 // waits for the next turn, as the server requires.
 const changesRunningAgent = computed(() => {
@@ -1268,6 +1268,13 @@ watch(agentId, (next, before) => {
   const codingAgent = (id: string) => state.agents.find(agent => agent.id === id)?.provider
   // Its agent may have been edited or deleted since the choice.
   const previous = catalogProvider.value || codingAgent(before)
+  // An explicit choice from another agent cannot override an ACP instance, even within ACP.
+  if (!route.params.id && (previous === 'acp' || codingAgent(next) === 'acp')) {
+    switchedCodingAgent('')
+    forgetCatalog()
+    return
+  }
+
   if (route.params.id || askedProvider.value || codingAgent(next) === previous)
     return
 
@@ -3038,6 +3045,7 @@ function key(event: KeyboardEvent) {
                   :models="codexModels"
                   :paused="!!detail?.paused"
                   :working="active"
+                  :queue-only="currentProvider === 'acp'"
                   :busy="busy"
                   @steer="update($event, 'steer')"
                   @edit="edit"

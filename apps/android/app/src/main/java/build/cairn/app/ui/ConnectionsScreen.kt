@@ -593,7 +593,9 @@ private fun AccountsSection(
             return@Column
         }
         if (all.isEmpty()) {
-            Note("Vos agents travaillent avec vos comptes Claude, Codex, OpenCode ou Antigravity.")
+            Note(
+                "Vos agents travaillent avec vos comptes Claude, Codex, OpenCode, Antigravity ou ACP."
+            )
             SignalButton(
                 "Ajouter votre premier compte",
                 Modifier.padding(top = 8.dp),
