@@ -673,6 +673,23 @@ impl Catalog {
         Ok(slug(&self.kind(s, kind).await?, model, reasoning))
     }
 
+    /// A trial must not fall back to a family's only remaining level if the
+    /// leased account's inventory changed since the user reviewed the pair.
+    pub(super) async fn trial_slug(
+        &self,
+        s: &Service,
+        kind: &str,
+        model: &str,
+        effort: &str,
+    ) -> Result<Option<String>> {
+        let models = self.kind(s, kind).await?;
+        Ok(models
+            .iter()
+            .find(|entry| entry["model"] == model)
+            .and_then(|entry| entry["slugs"][effort].as_str())
+            .map(str::to_owned))
+    }
+
     /// The model an account of `kind` runs for an agent without one: its kind's first.
     pub async fn default_model(&self, s: &Service, kind: &str) -> Result<Option<String>> {
         Ok(self
@@ -809,6 +826,79 @@ mod tests {
             "gemini-3-flash-preview"
         );
         assert!(slug(&models, "unknown", "").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_trial_rechecks_the_pinned_effort_on_the_leased_account() {
+        let root = tempfile::TempDir::new().unwrap();
+        let s = Service::new(Config {
+            antigravity_bin: crate::common::fixture("antigravity.mjs"),
+            ..crate::common::config(root.path())
+        })
+        .await
+        .unwrap();
+        s.accounts
+            .connect_api_key(
+                &s,
+                Provider::Antigravity,
+                "Trial",
+                GEMINI,
+                "synthetic-trial-key",
+                None,
+            )
+            .await
+            .unwrap();
+
+        let model = "gemini-4-neon";
+        let catalog = s.antigravity.models(&s).await.unwrap();
+        assert_eq!(catalog["error"], "");
+
+        let lease = s
+            .accounts
+            .acquire(&s, &crate::config::id(), Provider::Antigravity, model)
+            .await
+            .unwrap()
+            .unwrap();
+        let adapter = Provider::Antigravity.adapter();
+        let original = json!({
+            "model": model,
+            "reasoning": "xhigh",
+            "comparison": true,
+        });
+        let mut available = original.clone();
+        adapter
+            .configure_plan(&s, &mut available, Some(&lease))
+            .await
+            .unwrap();
+        assert_eq!(available["antigravityModel"], "gemini-4-neon-xhigh");
+
+        // A refresh leaves the family available but removes the reviewed level.
+        let high = parse_models("gemini-4-neon-high\tGemini 4 Neon (High)\n");
+        *s.antigravity.latest.write().unwrap() = Some(vec![(GEMINI.into(), high)]);
+        let mut queued = original.clone();
+        let error = adapter
+            .configure_plan(&s, &mut queued, Some(&lease))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 409);
+        assert!(queued["antigravityModel"].is_null());
+
+        let mut sibling = original.clone();
+        sibling["reasoning"] = "high".into();
+        adapter
+            .configure_plan(&s, &mut sibling, Some(&lease))
+            .await
+            .unwrap();
+        assert_eq!(sibling["antigravityModel"], "gemini-4-neon-high");
+
+        let mut ordinary = original;
+        ordinary["comparison"] = false.into();
+        adapter
+            .configure_plan(&s, &mut ordinary, Some(&lease))
+            .await
+            .unwrap();
+        assert_eq!(ordinary["antigravityModel"], "gemini-4-neon-high");
+        s.accounts.release(&s, &lease).await.unwrap();
     }
 
     #[test]

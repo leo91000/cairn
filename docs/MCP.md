@@ -272,6 +272,8 @@ and quota can change after the preview.
    aliases that resolve directly to the same model count as one model.
    Hybrid modes remain separate choices. Explicit
    efforts and nonstandard speeds require a matching catalog entry.
+   If a queued Antigravity trial loses its reviewed reasoning level on
+   the assigned account, launch fails without substituting another level.
    Codex and Claude aliases with default settings can still be tried
    when no catalog is available. Review the
    returned `branch` and `revision` before launching.
