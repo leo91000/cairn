@@ -1223,12 +1223,11 @@ pub(crate) fn observe_wait(
             && let Some(result) = observed.and_then(|o| o.result.as_ref())
             && let Some(triggered) = result["triggered"].as_array()
         {
-            for event in triggered.iter().filter_map(Value::as_str) {
-                let ids = blocker_ids(&link.baseline, event);
-                if !ids.is_empty() {
-                    link.ready_reports.insert(event.to_owned(), ids);
-                }
-            }
+            link.ready_reports = confirmed_reports(
+                &link.item,
+                &link.baseline,
+                triggered.iter().filter_map(Value::as_str),
+            );
         }
     } else {
         link.item.unavailable = true;
@@ -1725,16 +1724,34 @@ pub(crate) fn complete_delivery(db: &Db<'_>, run: &Value) -> Result<()> {
         if link.wakeup.as_deref() != Some(wakeup) || link.ready_reports.is_empty() {
             continue;
         }
-        let ready = std::mem::take(&mut link.ready_reports);
-        if continuation::wait_input(db, run)?
-            .is_some_and(|input| input["observation"]["state"] == "completed")
-        {
-            link.reported.extend(ready);
-        }
+        // A refresh after the launch claim may replace the staged input
+        // for a retry. The successful turn consumed the earlier report.
+        link.reported.append(&mut link.ready_reports);
         db.set_as(&key, &link, None)?;
         break;
     }
     Ok(())
+}
+
+/// Cursors retain identities through unknown reads, but a delivery may
+/// suppress only the blockers actually confirmed in this observation.
+fn confirmed_reports<'a>(
+    item: &GithubLink,
+    baseline: &Value,
+    triggered: impl Iterator<Item = &'a str>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let confirmed = initial_events(item);
+    let mut reports = BTreeMap::new();
+    for event in triggered.filter(|event| confirmed.contains(event)) {
+        let mut ids = blocker_ids(baseline, event);
+        if event == "approval_required" && item.checks.as_deref() == Some("unknown") {
+            ids.retain(|id| id == "review_required");
+        }
+        if !ids.is_empty() {
+            reports.insert(event.to_owned(), ids);
+        }
+    }
+    reports
 }
 
 fn stage_delivery(
@@ -1746,16 +1763,9 @@ fn stage_delivery(
     triggered: &[&str],
 ) -> Result<()> {
     if wakeup.starts_with(WAKE) {
-        let deliver = |target: &mut Link| {
-            for event in triggered {
-                let ids = blocker_ids(baseline, event);
-                if !ids.is_empty() {
-                    target.ready_reports.insert((*event).to_owned(), ids);
-                }
-            }
-        };
+        let reports = confirmed_reports(&link.item, baseline, triggered.iter().copied());
         if link.wakeup.as_deref() == Some(wakeup) {
-            deliver(link);
+            link.ready_reports = reports;
         } else {
             // The read and the mission may belong to separate projects
             // pointing at the same PR. Only the scheduled link owns rearm.
@@ -1768,7 +1778,7 @@ fn stage_delivery(
             if let Some(mut target) = db.kv_as::<Link>(&key)?
                 && target.wakeup.as_deref() == Some(wakeup)
             {
-                deliver(&mut target);
+                target.ready_reports = reports;
                 // Even with the same visible summary, the other project's
                 // comment, opinion or queue cursor can predate this delivery.
                 // Re-arm only after that project has confirmed a fresh cursor.
@@ -2249,9 +2259,7 @@ fn reconcile_refresh(
             });
             // After launch, a refresh can update the link but cannot add
             // another blocker to the prompt that the agent already received.
-            if !triggered.is_empty()
-                && (!staged || !RunCheckpoint::wait_launch_claimed_in(db, run)?)
-            {
+            if !staged || !RunCheckpoint::wait_launch_claimed_in(db, run)? {
                 stage_delivery(
                     db,
                     link,
@@ -2261,6 +2269,11 @@ fn reconcile_refresh(
                     &triggered,
                 )?;
             }
+        }
+        if matches!(result["state"].as_str(), Some("superseded" | "unavailable"))
+            && (!staged || !RunCheckpoint::wait_launch_claimed_in(db, run)?)
+        {
+            stage_delivery(db, link, &wakeup.id, &request, &Value::Null, &[])?;
         }
         if result["state"] == "superseded" {
             result["display"] = json!({
