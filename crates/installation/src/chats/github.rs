@@ -860,6 +860,7 @@ fn reconcile_checks(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum Evidence<'a> {
     Snapshot(&'a Snapshot),
     Superseded(&'a str, Option<&'a str>),
