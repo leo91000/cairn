@@ -3174,3 +3174,55 @@ async fn shared_refresh_matches_check_results_and_retracts_a_reopened_closure() 
         }
     }
 }
+
+#[tokio::test]
+async fn rejected_registrations_preserve_an_unchanged_snapshot_but_withdraw_a_revoked_approval() {
+    for revoke in [false, true] {
+        let f = Fixture::new().await;
+        let task = f.target().await;
+        let mut node = pr_checks::follow_pr();
+        node["reviewDecision"] = "APPROVED".into();
+        node["latestOpinionatedReviews"]["nodes"] = json!([{
+            "id": "approval", "state": "APPROVED", "commit": { "oid": SHA },
+        }]);
+        f.github.state(&json!({"pr": node}));
+        let read = json!({
+            "type": "github_follow",
+            "kind": "pull",
+            "projectId": f.project,
+            "number": 7,
+        });
+        let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+        let group = f.group("all", vec![read.clone(), finished]).await.unwrap();
+        let initial = &group["wakeup"]["members"][0]["observation"];
+        assert_eq!(initial["pluginResult"]["review"], "approved");
+
+        if revoke {
+            f.github.state(&json!({"pr": pr_checks::follow_pr()}));
+        }
+        assert_eq!(
+            f.group("all", vec![read, f.github_condition()])
+                .await
+                .unwrap_err(),
+            502
+        );
+        let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        let link = &view["links"][0];
+        assert_eq!(link["unavailable"], revoke, "{link}");
+
+        f.finish().await;
+        f.set_status(&task, "succeeded").await;
+        wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let result = &ready["wakeup"]["observation"]["members"][0]["result"];
+        if revoke {
+            assert!(link["review"].is_null());
+            assert_eq!(result["state"], "unavailable", "{result}");
+            assert!(result["pluginResult"]["review"].is_null());
+        } else {
+            assert_eq!(link["review"], "approved");
+            assert_eq!(result["pluginResult"]["review"], "approved", "{result}");
+            assert_eq!(result["state"], initial["state"]);
+        }
+    }
+}

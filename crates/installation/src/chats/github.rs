@@ -865,6 +865,7 @@ enum Evidence<'a> {
     Snapshot(&'a Snapshot),
     Superseded(&'a str, Option<&'a str>),
     Partial(&'a Value),
+    Rejected(&'a ReadHead),
 }
 
 /// A failed registration can still disprove the head of a previous wait.
@@ -875,6 +876,7 @@ pub(crate) struct ReadHead {
     source: ObservationSource,
     started_at: i64,
     partial: Value,
+    verified: Option<Value>,
 }
 
 impl ReadHead {
@@ -902,6 +904,12 @@ impl ReadHead {
             condition: condition.clone(),
             source: observed.source.clone()?,
             started_at: observed.started_at,
+            verified: (observed
+                .result
+                .as_ref()
+                .is_none_or(|r| r["state"] != "unavailable")
+                && raw["retry"] != true)
+                .then(|| raw.clone()),
             partial: json!({
                 "state": "unavailable",
                 "kind": "pull",
@@ -911,6 +919,64 @@ impl ReadHead {
                 "intermediateHeadSha": raw["intermediateHeadSha"],
             }),
         })
+    }
+
+    // Compare only the facts this read could verify. In particular a
+    // pending checks probe has no opinion on reviews or mergeability.
+    fn contradicts(&self, prior: &Value) -> bool {
+        fn status(value: &Value) -> &str {
+            value["status"]
+                .as_str()
+                .or_else(|| value["pullRequestState"].as_str())
+                .unwrap_or("open")
+        }
+
+        fn conclusion(value: &Value) -> &str {
+            value["checks"]
+                .as_str()
+                .or_else(|| value["conclusion"].as_str())
+                .unwrap_or("pending")
+        }
+
+        fn details(value: &Value) -> Option<&Value> {
+            value
+                .get("checkDetails")
+                .or_else(|| value.get("checks").filter(|checks| checks.is_array()))
+        }
+
+        let Some(current) = &self.verified else {
+            return true;
+        };
+        if !status(prior).eq_ignore_ascii_case(status(current)) {
+            return true;
+        }
+        if current["state"] == "superseded" {
+            // Only the head and lifecycle were verified.
+            return false;
+        }
+        let both_follow = prior["prNumber"].is_null() && current["prNumber"].is_null();
+        if both_follow
+            && (["review", "mergeable", "blocking"]
+                .iter()
+                .any(|key| prior[*key] != current[*key])
+                || (prior["baseline"].is_object()
+                    && prior["baseline"]["opinions"] != current["baseline"]["opinions"]))
+        {
+            return true;
+        }
+        if !status(current).eq_ignore_ascii_case("open") {
+            return false;
+        }
+        if conclusion(prior) != conclusion(current) {
+            return true;
+        }
+        match (details(prior), details(current)) {
+            (Some(before), Some(after)) => {
+                check_outcomes(before, prior.get("missingChecks"))
+                    != check_outcomes(after, current.get("missingChecks"))
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn withdraw(&self, db: &Db<'_>, run: &Value) -> Result<()> {
@@ -941,8 +1007,14 @@ impl ReadHead {
         if followed(&self.condition) {
             identity.source = Some(self.source.clone());
         }
-        refresh_aliases(db, run, &request, Evidence::Partial(&self.partial))?;
-        reconcile_refresh(db, run, &mut identity, Some(&self.partial), self.started_at)
+        refresh_aliases(db, run, &request, Evidence::Rejected(self))?;
+        reconcile_refresh(
+            db,
+            run,
+            &mut identity,
+            Refresh::Rejected(self),
+            self.started_at,
+        )
     }
 }
 
@@ -976,7 +1048,7 @@ fn refresh_aliases(
     for (key, mut other) in db.keys_as::<Link>(&prefix)? {
         let previous = &other.item;
         let original = request["projectId"] == previous.project_id;
-        if (original && !matches!(evidence, Evidence::Partial(_)))
+        if (original && !matches!(evidence, Evidence::Partial(_) | Evidence::Rejected(_)))
             || !matches_item(request, previous)
             || !previous.repository.eq_ignore_ascii_case(&repo)
             || other.authorize(db, run).is_err()
@@ -992,6 +1064,13 @@ fn refresh_aliases(
         let contradicted = match evidence {
             Evidence::Superseded(head, other) => {
                 different_head(head) || other.is_some_and(different_head)
+            }
+            Evidence::Rejected(read) => {
+                read.partial["headSha"].as_str().is_some_and(different_head)
+                    || read.partial["intermediateHeadSha"]
+                        .as_str()
+                        .is_some_and(different_head)
+                    || read.contradicts(&serde_json::to_value(previous)?)
             }
             Evidence::Partial(raw) => {
                 original
@@ -1780,6 +1859,12 @@ fn check_outcomes<'a>(
     outcomes
 }
 
+#[derive(Clone, Copy)]
+enum Refresh<'a> {
+    Shared(Option<&'a Value>),
+    Rejected(&'a ReadHead),
+}
+
 /// A separate read may confirm a push while an older poll is in flight,
 /// or while its completed result is waiting for execution capacity. Persist
 /// supersession in the same transaction so neither can launch on old data.
@@ -1787,9 +1872,13 @@ fn reconcile_refresh(
     db: &Db<'_>,
     run: &Value,
     link: &mut Link,
-    current: Option<&Value>,
+    refresh: Refresh<'_>,
     started_at: i64,
 ) -> Result<()> {
+    let current = match refresh {
+        Refresh::Shared(raw) => raw,
+        Refresh::Rejected(read) => Some(&read.partial),
+    };
     // A partial response can prove a change of head, but cannot confirm
     // comments, blockers or any other state. Never substitute a cached SHA.
     let head = current
@@ -1908,6 +1997,15 @@ fn reconcile_refresh(
                 .observation
                 .as_ref()
                 .is_some_and(|o| matches!(o.state.as_str(), "completed" | "closed"))
+            {
+                continue;
+            }
+            if let Refresh::Rejected(read) = refresh
+                && let Some(prior) = slot
+                    .observation
+                    .as_ref()
+                    .and_then(|o| o.plugin_result.as_ref())
+                && !read.contradicts(&serde_json::to_value(prior)?)
             {
                 continue;
             }
@@ -2222,7 +2320,7 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 refresh_aliases(db, &run, &request, Evidence::Snapshot(&snapshot))?;
                 publish(&mut link, snapshot, source.clone());
                 if link.authorize(db, &run).is_ok() {
-                    reconcile_refresh(db, &run, &mut link, Some(raw), started_at)?;
+                    reconcile_refresh(db, &run, &mut link, Refresh::Shared(Some(raw)), started_at)?;
                 }
             } else {
                 // A failed refresh also supersedes an older observation
@@ -2240,7 +2338,13 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                     record_read(db, &run, &link.item.repository, &request)?;
                 }
                 if link.authorize(db, &run).is_ok() {
-                    reconcile_refresh(db, &run, &mut link, partial.as_ref(), started_at)?;
+                    reconcile_refresh(
+                        db,
+                        &run,
+                        &mut link,
+                        Refresh::Shared(partial.as_ref()),
+                        started_at,
+                    )?;
                 }
                 link.item.unavailable = true;
             }
