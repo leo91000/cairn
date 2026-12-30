@@ -104,6 +104,20 @@ watch([current, () => props.draft], ([session, draft]) => {
   }
 }, { immediate: true })
 
+// A native modal makes Stop and Discard inaccessible. Cover both the shared
+// Modal component (including private fill review) and standalone viewers.
+watch(() => current.value?.phase, (phase, _, cleanup) => {
+  if (phase !== 'starting' && phase !== 'listening')
+    return
+  const session = current.value
+  const dialogs = new MutationObserver((changes) => {
+    if (changes.some(({ target }) => target instanceof HTMLDialogElement && target.open))
+      pause(session)
+  })
+  dialogs.observe(document, { subtree: true, attributeFilter: ['open'] })
+  cleanup(() => dialogs.disconnect())
+})
+
 function visibilityChanged() {
   if (document.hidden)
     pause(current.value)

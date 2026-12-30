@@ -7,6 +7,9 @@ original, then insert it in the draft. Sending the message is a separate action.
 A recording cannot become a questionnaire answer. If you switch conversations,
 return to the original draft to review it. Discard the clip to start again.
 
+On the web, opening a dialog such as a private fill request stops the microphone.
+Any transcription stays with the original conversation for review.
+
 ## On this device
 
 Install a French (France) speech model through the device or browser first.
