@@ -1,6 +1,13 @@
 import type { Provider } from '../../../packages/contracts/accounts'
 import type { CodingAgentModel } from '../../../packages/contracts/models'
 
+/** ACP model IDs start with the pinned account ID and a slash. */
+export function sameAcpInstance(saved: string, candidate: string): boolean {
+  const separator = saved.indexOf('/')
+  return separator > 0 && separator < saved.length - 1
+    && candidate.startsWith(saved.slice(0, separator + 1)) && candidate.length > separator + 1
+}
+
 function stripContextVariant(value: string): string {
   const lower = value.toLowerCase()
   if (lower.endsWith(']')) {

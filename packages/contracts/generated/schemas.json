@@ -187,7 +187,7 @@
       "additionalProperties": false,
       "properties": {
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         }
       },
@@ -230,7 +230,7 @@
               "type": "string"
             },
             "provider": {
-              "pattern": "^(codex|claude|opencode|antigravity)$",
+              "pattern": "^(codex|claude|opencode|antigravity|acp)$",
               "type": "string"
             }
           },
@@ -329,7 +329,7 @@
         },
         "provider": {
           "default": "codex",
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "state": {
@@ -358,7 +358,7 @@
           "type": "string"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "state": {
@@ -656,7 +656,7 @@
         },
         "provider": {
           "default": "codex",
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "reasoning": {
@@ -754,7 +754,7 @@
         },
         "provider": {
           "description": "Null when the agent has no fallback.",
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -885,7 +885,7 @@
         },
         "provider": {
           "default": "codex",
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "reasoning": {
@@ -1217,7 +1217,7 @@
       "properties": {
         "accountRequired": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -1487,7 +1487,7 @@
         },
         "provider": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -1968,7 +1968,7 @@
           "type": "string"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "reason": {
@@ -2125,7 +2125,7 @@
         },
         "provider": {
           "default": "",
-          "pattern": "^(|codex|claude|opencode|antigravity)$",
+          "pattern": "^(|codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "questionId": {
@@ -2223,7 +2223,7 @@
         },
         "provider": {
           "default": "",
-          "pattern": "^(|codex|claude|opencode|antigravity)$",
+          "pattern": "^(|codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "reasoning": {
@@ -2518,7 +2518,7 @@
         },
         "provider": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -2819,7 +2819,7 @@
         },
         "provider": {
           "default": "codex",
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "remainingPercent": {
@@ -2886,7 +2886,7 @@
         "required": {
           "default": [],
           "items": {
-            "pattern": "^(codex|claude|opencode|antigravity)$",
+            "pattern": "^(codex|claude|opencode|antigravity|acp)$",
             "type": "string"
           },
           "type": "array"
@@ -2911,7 +2911,7 @@
           "type": "string"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         }
       },
@@ -2933,7 +2933,7 @@
           ]
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         }
       },
@@ -3022,7 +3022,7 @@
         },
         "provider": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -3106,7 +3106,7 @@
           ]
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         }
       },
@@ -3200,7 +3200,7 @@
           "type": "string"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         }
       },
@@ -3277,7 +3277,7 @@
               "type": "string"
             },
             "provider": {
-              "pattern": "^(codex|claude|opencode|antigravity)$",
+              "pattern": "^(codex|claude|opencode|antigravity|acp)$",
               "type": "string"
             }
           },
@@ -3346,7 +3346,7 @@
         },
         "accountRequired": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -3526,7 +3526,7 @@
         },
         "provider": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -4088,7 +4088,7 @@
           "description": "Omission inherits the requester project. An explicit choice can clear it."
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -4202,7 +4202,7 @@
           ]
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -4621,7 +4621,7 @@
         },
         "provider": {
           "default": "",
-          "pattern": "^(|codex|claude|opencode|antigravity)$",
+          "pattern": "^(|codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "reasoning": {
@@ -4699,7 +4699,7 @@
           "type": "array"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "reset": {
@@ -6187,7 +6187,7 @@
         },
         "provider": {
           "default": "codex",
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         }
       },
@@ -7097,7 +7097,7 @@
           "type": "string"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "revision": {
@@ -7808,7 +7808,7 @@
           "type": "array"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         }
       },
@@ -7849,7 +7849,7 @@
               "type": "string"
             },
             "provider": {
-              "pattern": "^(codex|claude|opencode|antigravity)$",
+              "pattern": "^(codex|claude|opencode|antigravity|acp)$",
               "type": "string"
             }
           },
@@ -11412,7 +11412,7 @@
           "type": "string"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "requestId": {
@@ -13524,7 +13524,7 @@
         },
         "provider": {
           "default": "codex",
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "reasoning": {
@@ -13729,7 +13729,7 @@
         },
         "provider": {
           "description": "Null when the agent has no fallback.",
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -14381,7 +14381,7 @@
           "type": "array"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "revision": {
@@ -14571,7 +14571,7 @@
         },
         "accountRequired": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -14751,7 +14751,7 @@
         },
         "provider": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -15853,7 +15853,7 @@
         },
         "accountRequired": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -15914,7 +15914,7 @@
         },
         "provider": {
           "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": [
             "string",
             "null"
@@ -18051,7 +18051,7 @@
           "type": "string"
         },
         "provider": {
-          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "pattern": "^(codex|claude|opencode|antigravity|acp)$",
           "type": "string"
         },
         "revision": {

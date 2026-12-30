@@ -1380,6 +1380,11 @@ impl Mcps {
             configuration.add_browser(origin, &token, local_host, firecracker_vm);
         }
         configuration.env.insert(RUN_TOKEN_ENV, token.clone());
+        // An adapter can refuse an unrepresentable policy. Validate before
+        // publishing any grant, including for a command server with limited tools.
+        let mut rendered = provider
+            .adapter()
+            .mcp_configuration(&configuration.native)?;
         let grant = RunGrant {
             run_id: text(run, "chatId").to_owned(),
             message_id: crate::waits::execution_id(run).as_str().map(str::to_owned),
@@ -1402,9 +1407,6 @@ impl Mcps {
             })
             .await?;
         configuration.redactions.retain(|r| r.len() > 3);
-        let mut rendered = provider
-            .adapter()
-            .mcp_configuration(&configuration.native)?;
         rendered["env"] = serde_json::to_value(configuration.env)?;
         rendered["redactions"] = serde_json::to_value(configuration.redactions)?;
         Ok(rendered)

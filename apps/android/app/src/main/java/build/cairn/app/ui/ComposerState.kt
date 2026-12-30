@@ -213,13 +213,29 @@ private constructor(
         fun providerOf(id: String) = agents.find { it.id == id }?.provider
         // Its agent may have been edited or deleted since the choice.
         val previous = catalog.ifEmpty { providerOf(agent) }
-        val kept = codingAgent.isNotEmpty() || previous == providerOf(next)
+        val destination = providerOf(next)
+        val acpChange =
+            next != agent && (previous == ACP || destination == ACP || codingAgent == ACP)
+        val kept = !acpChange && (codingAgent.isNotEmpty() || previous == destination)
         if (agent != next) review.clear()
         agent = next
-        if (kept) return
+        if (!kept) inheritAgentModel()
+    }
+
+    /** Preserve message text, attachments and Plan intent while dropping stale overrides. */
+    fun inheritAgentModel() {
+        provider = ""
+        forgetCatalog()
         model = ""
         reasoning = ""
         speed = ""
+    }
+
+    fun incompatibleAcpChoice(agentProvider: String?, assignedModel: String): Boolean {
+        val chosen = sentProvider(agentProvider)
+        if (agentProvider == null || (agentProvider != ACP && chosen != ACP)) return false
+        return chosen != agentProvider ||
+            (model.isNotBlank() && acpInstance(model) != acpInstance(assignedModel))
     }
 
     // Per-file states: refused before upload, uploading, or failed to upload.

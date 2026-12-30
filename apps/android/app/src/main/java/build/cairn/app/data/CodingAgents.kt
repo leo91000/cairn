@@ -16,6 +16,14 @@ data class CodingAgent(
     val accountSignIn: Boolean = false,
 )
 
+const val ACP = "acp"
+
+/** ACP model IDs are scoped to one immutable account, including on a resumed turn. */
+fun acpInstance(model: String): String? =
+    model.substringBefore('/', "").takeIf {
+        it.isNotBlank() && model.substringAfter('/').isNotBlank()
+    }
+
 val codingAgents =
     listOf(
         CodingAgent("codex", "OpenAI", "Compte ChatGPT", "Codex", planTurns = true),
@@ -41,6 +49,14 @@ val codingAgents =
             ordered = true,
             planTurns = true,
             accountSignIn = true,
+        ),
+        CodingAgent(
+            ACP,
+            "Catalogue ACP",
+            "Instance par clé API",
+            "ACP",
+            apiKeys = true,
+            requiresModel = true,
         ),
     )
 

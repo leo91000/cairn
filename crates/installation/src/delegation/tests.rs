@@ -335,7 +335,13 @@ fn rejects_intent_to_add_and_accepts_the_full_path_selection_envelope() {
     assert!(
         super::source::capture_command("/fixture/repo", "/tmp/file", &paths).len() < 128 * 1024
     );
-    for path in [".ENV.local", ".gemini/credentials"] {
+    for path in [
+        ".ENV.local",
+        ".gemini/credentials",
+        ".acp/archives/program",
+        ".kiro/settings/cli.json",
+        ".vibe/logs/session",
+    ] {
         assert!(validate_selection(&[path.into()]).is_err(), "{path}");
     }
 }

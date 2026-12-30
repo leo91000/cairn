@@ -141,7 +141,7 @@ CREATE TABLE chat_messages(
     chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     revision TEXT NOT NULL CHECK(length(revision)>0),
     text TEXT NOT NULL,
-    provider TEXT NOT NULL CHECK(provider IN ('','codex','claude','opencode','antigravity')),
+    provider TEXT NOT NULL CHECK(provider IN ('','codex','claude','opencode','antigravity','acp')),
     model TEXT NOT NULL,
     reasoning TEXT NOT NULL,
     speed TEXT NOT NULL,

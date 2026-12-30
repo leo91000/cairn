@@ -14,6 +14,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
@@ -285,7 +287,7 @@ class CairnApi(
         return Performance.measure(
             if (method in setOf("GET", "HEAD")) PerfOperation.API_READ else PerfOperation.API_WRITE
         ) {
-            exchange(request, if (method == "POST" && longRequest(path)) imports else http) {
+            exchange(request, if (method == "POST" && longRequest(path, body)) imports else http) {
                 checkResponse(it)
                 it.body.string()
             }
@@ -434,12 +436,15 @@ private fun Response.withConnectionErrors(): Response {
 }
 
 /**
- * Imports, skill batches and staged uploads may clone or transfer several megabytes; trying a rule
- * may take the installation more than 15 seconds.
+ * Imports, skill batches and staged uploads may transfer several megabytes. Trying a rule can take
+ * more than 15 seconds. ACP setup and key replacement can also wait for a distribution download
+ * before a connection is confirmed.
  */
-internal fun longRequest(path: String): Boolean {
+internal fun longRequest(path: String, body: JsonElement? = null): Boolean {
     val route = path.substringBefore('?')
-    return route == "/projects/import" ||
+    return (route == "/accounts" && (body as? JsonObject)?.get("provider") == JsonPrimitive(ACP)) ||
+        (route.startsWith("/accounts/") && route.endsWith("/api-key")) ||
+        route == "/projects/import" ||
         route == "/hook-rules/try" ||
         (route.startsWith("/chats/") && route.endsWith("/dictation")) ||
         route == "/skills/uploads" ||

@@ -15,7 +15,7 @@ data class ChatFallback(
 ) {
     init {
         require(at in 0L..9007199254740991L)
-        require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(provider))
+        require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(provider))
         require(Regex("^(usage|account|model)\$").containsMatchIn(reason))
     }
 }
