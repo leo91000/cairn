@@ -455,8 +455,8 @@ private fun comparisonPreparation(path: String): Boolean =
 
 /**
  * Imports, skill batches and staged uploads may transfer several megabytes. Git preparation for
- * comparisons and rule trials can exceed the normal timeout. ACP setup and key replacement can
- * also wait for a distribution download before a connection is confirmed.
+ * comparisons and rule trials can exceed the normal timeout. ACP setup and key replacement can also
+ * wait for a distribution download before a connection is confirmed.
  */
 internal fun longRequest(path: String, body: JsonElement? = null): Boolean {
     val route = path.substringBefore('?')
