@@ -2409,14 +2409,15 @@ async fn supersession_from_a_hidden_link_withdraws_success_on_a_visible_alias() 
         other["action"] = "remind".into();
         other["events"] = json!(["success"]);
         change(&f, "alice", other).await;
-        let checks = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
-        node["commits"] = pr_checks::pr(&[checks], &["CI"])["commits"].clone();
+        let mut check = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
         // A terminal state can supersede the original watch without moving
         // the head the alias saw on its last successful read.
         if state != "OPEN" {
             node["headRefOid"] = "2".repeat(40).into();
-            node["commits"]["nodes"][0]["commit"]["oid"] = node["headRefOid"].clone();
+            check["checkSuite"]["commit"]["oid"] = node["headRefOid"].clone();
         }
+        node["commits"] = pr_checks::pr(&[check], &["CI"])["commits"].clone();
+        node["commits"]["nodes"][0]["commit"]["oid"] = node["headRefOid"].clone();
         f.github.state(&json!({"pr":node}));
         poll_once(&f.s).await.unwrap();
         assert_eq!(
