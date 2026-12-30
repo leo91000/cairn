@@ -812,6 +812,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hex",
+ "html5gum",
  "http-body-util",
  "hyper 1.11.1",
  "hyper-util",
@@ -2150,6 +2151,12 @@ checksum = "cc627f471c528ff0c4a49e1d5e60450c8f6461dd6d10ba9dcd3a61d3dff7728d"
 dependencies = [
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "html5gum"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2ab2ccf7fd3df0a813616f38ff8f557cdae34f06664ceb81a67241cc54bc2626"
 
 [[package]]
 name = "http"

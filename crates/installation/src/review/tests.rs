@@ -664,15 +664,23 @@ fn upgrade_from_schema_53_preserves_conversations() {
     let connection = rusqlite::Connection::open(&file).unwrap();
     fixture(&Db(&connection)).unwrap();
     connection
+        .execute_batch(include_str!("../../tests/fixtures/recreate-schema-54.sql"))
+        .unwrap();
+    connection
         .execute_batch(
-            "DROP TABLE review_baselines; DROP TABLE review_files; DROP TABLE review_batches; DROP TABLE review_marks;
-         DROP TABLE review_revisions; PRAGMA user_version=53;",
+            "DROP TABLE review_baselines; DROP TABLE review_files; DROP TABLE review_batches;
+             DROP TABLE review_marks; DROP TABLE review_revisions; PRAGMA user_version=53;",
         )
         .unwrap();
     drop(connection);
     drop(Store::open(root.path()).unwrap());
     let connection = rusqlite::Connection::open(file).unwrap();
     assert!(connection.table_exists(None, "review_revisions").unwrap());
+    assert!(
+        connection
+            .table_exists(None, "conversation_groups")
+            .unwrap()
+    );
     assert_eq!(
         Db(&connection).conversation("chat").unwrap().unwrap().title,
         "Review"

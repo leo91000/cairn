@@ -514,6 +514,9 @@ pub struct Chat {
     #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
     #[ts(optional = nullable, type = "number | null")]
     pub snoozed_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub snooze_trigger: Option<SnoozeTrigger>,
     #[serde(default)]
     #[ts(optional = nullable)]
     #[schemars(

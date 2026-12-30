@@ -27,6 +27,10 @@ pub struct ReadMark {
     #[schemars(range(min = 1, max = 9007199254740991_i64))]
     #[ts(optional, type = "number")]
     pub snoozed_until: Option<i64>,
+    /// Include the observed trigger when dismissing a conditional reminder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snooze_trigger: Option<SnoozeTrigger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -47,7 +51,7 @@ pub struct MarkReadOutput {
 }
 
 /// How an account snoozes a conversation until a later time, or brings it back early.
-/// A snooze lasts until its deadline or until the conversation has later activity.
+/// Before the deadline, timed snoozes end on later activity and conditional ones on their trigger.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     tag = "kind",
@@ -65,7 +69,31 @@ pub enum ConversationSnoozeAction {
         #[ts(type = "number")]
         until: i64,
     },
-    Restore,
+    Restore {
+        /// Send the observed activity time with until to protect a later turn's reminder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 9007199254740991_i64))]
+        #[ts(optional, type = "number")]
+        finished_at: Option<i64>,
+        /// The observed deadline. Omit all fields for an unconditional restore.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 9007199254740991_i64))]
+        #[ts(optional, type = "number")]
+        until: Option<i64>,
+        /// The observed trigger, omitted for a timed reminder.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        trigger: Option<SnoozeTrigger>,
+    },
+    Wait {
+        #[schemars(range(min = 1, max = 9007199254740991_i64))]
+        #[ts(type = "number")]
+        finished_at: i64,
+        #[schemars(range(min = 1, max = 9007199254740991_i64))]
+        #[ts(type = "number")]
+        until: i64,
+        trigger: SnoozeTrigger,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]

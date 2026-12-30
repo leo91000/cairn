@@ -857,6 +857,7 @@ pub async fn authorize_request(s: &Service, input: &crate::http::Input) -> Resul
         && matches!(
             parts.as_slice(),
             ["runs" | "chats", _, "timeline-content" | "event-content"]
+                | ["chats", "search" | "organize"]
         )
     {
         return Ok(());

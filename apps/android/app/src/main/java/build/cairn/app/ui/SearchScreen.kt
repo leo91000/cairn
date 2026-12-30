@@ -16,6 +16,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -24,6 +25,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -55,6 +57,9 @@ internal data class SearchHit(
     val avatar: String = title,
 )
 
+private val queryParts = Regex(""""([^"]*)"|[^\s"]+""")
+private val spaces = Regex("""\s+""")
+
 /** Matches titles, agents, projects and descriptions; titles first. */
 internal fun searchWorkspace(
     query: String,
@@ -62,25 +67,35 @@ internal fun searchWorkspace(
     state: Workspace,
     rules: List<JsonObject> = emptyList(),
 ): List<SearchHit> {
-    val q = query.trim()
-    if (q.isEmpty()) return emptyList()
-    fun String.hit() = contains(q, ignoreCase = true)
-    val hits = mutableListOf<Pair<Int, SearchHit>>()
-    chats.forEach {
-        val extra = "${it.agentName} ${it.projectName.orEmpty()}"
-        if (it.title.hit() || extra.hit())
-            hits +=
-                (if (it.title.hit()) 0 else 1) to
-                    SearchHit(
-                        SearchKind.CHAT,
-                        it.id,
-                        it.title,
-                        listOfNotNull(it.agentName.ifBlank { null }, it.projectName)
-                            .joinToString(" · "),
-                        it.agentId,
-                        it.agentName.ifBlank { it.title },
-                    )
+    val terms =
+        queryParts
+            .findAll(query)
+            .map { it.value.trim('"').trim().replace(spaces, " ") }
+            .filter { it.isNotEmpty() }
+            .toList()
+    if (terms.isEmpty()) return emptyList()
+    fun String.hit(): Boolean {
+        val normalized = replace(spaces, " ")
+        return terms.all { normalized.contains(it, ignoreCase = true) }
     }
+    val hits = mutableListOf<Pair<Int, SearchHit>>()
+    chats
+        .filter { it.lifecycle == "active" }
+        .forEach {
+            val extra = "${it.agentName} ${it.projectName.orEmpty()}"
+            if (it.title.hit() || extra.hit())
+                hits +=
+                    (if (it.title.hit()) 0 else 1) to
+                        SearchHit(
+                            SearchKind.CHAT,
+                            it.id,
+                            it.title,
+                            listOfNotNull(it.agentName.ifBlank { null }, it.projectName)
+                                .joinToString(" · "),
+                            it.agentId,
+                            it.agentName.ifBlank { it.title },
+                        )
+        }
     // Members start conversations only with the agents they may use.
     state.agents
         .filter { canUseAgent(state.usableAgents, it.id) }
@@ -139,10 +154,93 @@ fun SearchScreen(
     newChat: (String) -> Unit,
     openAgent: (String) -> Unit,
     open: (String) -> Unit,
+    joinLatest: (String) -> Unit = openChat,
 ) {
-    val live = rememberLive(vm, state, "/chats/stream")
-    var query by rememberSaveable { mutableStateOf("") }
-    var scope by rememberSaveable { mutableStateOf<String?>(null) }
+    if (state.signingOut || !state.session.authenticated) return
+    key(state.session.account?.id, vm.api.cacheScope) {
+        SearchContent(vm, state, back, openChat, newChat, openAgent, open, joinLatest)
+    }
+}
+
+/** Save the query and its restrictions together, never the results or any snippets. */
+private class SearchDraft(
+    query: String = "",
+    scope: String? = null,
+    filters: ConversationFilters = ConversationFilters(),
+) {
+    val query = mutableStateOf(query)
+    val scope = mutableStateOf(scope)
+    val filters = mutableStateOf(filters)
+}
+
+private fun searchDraftSaver(account: String?, installation: String) =
+    listSaver<SearchDraft, String?>(
+        save = {
+            listOf(
+                account,
+                installation,
+                it.query.value,
+                it.scope.value,
+                wireJson.encodeToString(it.filters.value),
+            )
+        },
+        restore = { saved ->
+            if (saved[0] != account || saved[1] != installation) null
+            else
+                runCatching {
+                    SearchDraft(
+                        checkNotNull(saved[2]),
+                        saved[3],
+                        wireJson.decodeFromString<ConversationFilters>(checkNotNull(saved[4])),
+                    )
+                }
+                    .getOrNull()
+        },
+    )
+
+@Composable
+private fun SearchContent(
+    vm: CairnViewModel,
+    state: Workspace,
+    back: () -> Unit,
+    openChat: (String) -> Unit,
+    newChat: (String) -> Unit,
+    openAgent: (String) -> Unit,
+    open: (String) -> Unit,
+    joinLatest: (String) -> Unit,
+) {
+    val live = rememberFilConversations(vm, state)
+    val chats = live.state?.chats.orEmpty().filter { it.lifecycle == "active" }
+    val groups = rememberGroups(vm.api)
+    val draft =
+        rememberSaveable(saver = searchDraftSaver(state.session.account?.id, vm.api.cacheScope)) {
+            SearchDraft()
+        }
+    var query by draft.query
+    var scope by draft.scope
+    var filters by draft.filters
+    val filtered =
+        remember(chats, filters, groups.list) { filters.conversations(chats, groups.list) }
+    val byId = remember(filtered) { filtered.associateBy { it.id } }
+    var manage by remember { mutableStateOf(false) }
+    val focusManager = LocalFocusManager.current
+    fun manageGroups() {
+        focusManager.clearFocus()
+        manage = true
+    }
+    if (manage)
+        GroupManager(
+            groups,
+            chats.map { it.id }.toSet(),
+            close = { manage = false },
+            deleted = { id ->
+                // Read the live selection when the server confirms the deletion.
+                if (filters.group == id) filters = filters.copy(group = null)
+            },
+        ) {
+            filters = filters.copy(group = it)
+            manage = false
+        }
     var rules by remember(vm.api.cacheScope) { mutableStateOf<List<JsonObject>?>(null) }
     var rulesUnavailable by remember(vm.api.cacheScope) { mutableStateOf(false) }
     LaunchedEffect(vm.api.cacheScope) {
@@ -157,12 +255,23 @@ fun SearchScreen(
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
     val hits =
-        remember(query, live.state?.chats, state, rules) {
-            searchWorkspace(query, live.state?.chats.orEmpty(), state, rules.orEmpty())
+        remember(query, filtered, state, rules) {
+            searchWorkspace(query, filtered, state, rules.orEmpty())
         }
     val missingRules = rules == null && (scope == null || scope == SearchKind.RULE.name)
     val showRulesError = missingRules && rulesUnavailable
-    val shown = hits.filter { scope == null || it.kind.name == scope }
+    val showConversations = scope == null || scope == SearchKind.CHAT.name
+    val shown = hits.filter {
+        (scope == null || it.kind.name == scope) &&
+            (it.kind != SearchKind.CHAT || filters.source == null) &&
+            (it.kind == SearchKind.CHAT || filters == ConversationFilters())
+    }
+    val members = groups.list.find { it.id == filters.group }?.chatIds
+    val missingGroup = filters.group != null && members == null
+    val request =
+        if (showConversations && !missingGroup && query.isNotBlank()) filters.request(query.trim())
+        else null
+    val results = rememberResults(vm.api, request, byId, members, joinLatest, vm)
     val topAgent = hits.firstOrNull { it.kind == SearchKind.AGENT }
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -187,7 +296,16 @@ fun SearchScreen(
                 Spacer(Modifier.width(10.dp))
                 BasicTextField(
                     query,
-                    { query = it.take(200) },
+                    {
+                        query =
+                            if (it.codePointCount(0, it.length) > 200)
+                                it.substring(0, it.offsetByCodePoints(0, 200))
+                            else it
+                        if (query.isBlank()) {
+                            scope = null
+                            filters = filters.copy(source = null)
+                        }
+                    },
                     Modifier.weight(1f).focusRequester(focus).testTag("search-field"),
                     singleLine = true,
                     textStyle =
@@ -210,7 +328,11 @@ fun SearchScreen(
                 )
                 if (query.isNotEmpty())
                     androidx.compose.material3.IconButton(
-                        onClick = { query = "" },
+                        onClick = {
+                            query = ""
+                            scope = null
+                            filters = filters.copy(source = null)
+                        },
                         Modifier.offset(x = 12.dp),
                     ) {
                         Icon(
@@ -223,11 +345,37 @@ fun SearchScreen(
             }
             TextButton(onClick = back) { Text("Annuler") }
         }
+        if (missingGroup && !groups.loaded && !groups.error) {
+            Text("Chargement des groupes…", Modifier.padding(12.dp))
+        } else if (missingGroup) {
+            // A remote deletion must never broaden a scoped search without an explicit action.
+            TextButton(onClick = { filters = filters.copy(group = null) }) {
+                Text("Groupe indisponible · Retirer le filtre")
+            }
+        }
+        if (query.isBlank()) {
+            ConversationControls(chats, filters, groups.list, false, ::manageGroups) {
+                filters = it
+            }
+            ConversationQueue(
+                vm,
+                state,
+                chats,
+                filtered,
+                groups,
+                filters,
+                openChat,
+            )
+            return@Column
+        }
         Row(
             Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             SignalChip("Tout", scope == null) { scope = null }
+            if (showConversations && filters != ConversationFilters()) {
+                TextButton(onClick = { filters = ConversationFilters() }) { Text("Réinitialiser") }
+            }
             SearchKind.entries.forEach { kind ->
                 SignalChip(
                     kind.label,
@@ -235,17 +383,24 @@ fun SearchScreen(
                     hits
                         .count { it.kind == kind }
                         .takeIf {
-                            query.isNotBlank() && (kind != SearchKind.RULE || rules != null)
+                            kind != SearchKind.CHAT && (kind != SearchKind.RULE || rules != null)
                         },
                 ) {
                     scope = if (scope == kind.name) null else kind.name
+                    if (kind != SearchKind.CHAT) filters = ConversationFilters()
                 }
             }
         }
         LazyColumn(
-            Modifier.weight(1f).imePadding(),
+            Modifier.weight(1f).imePadding().testTag("search-results"),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 24.dp),
         ) {
+            if (showConversations)
+                item {
+                    ConversationControls(chats, filters, groups.list, true, ::manageGroups) {
+                        filters = it
+                    }
+                }
             if (showRulesError)
                 item {
                     Notice(
@@ -254,16 +409,7 @@ fun SearchScreen(
                         tone = NoticeTone.WARNING,
                     )
                 }
-            if (query.isBlank() && !showRulesError)
-                item {
-                    Text(
-                        "Conversations, agents, règles, projets et skills.",
-                        Modifier.padding(horizontal = 4.dp, vertical = 16.dp),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            if (scope == null && topAgent != null)
+            if (scope == null && topAgent != null && filters == ConversationFilters())
                 item(key = "actions") {
                     Eyebrow("Actions", Modifier.padding(start = 4.dp, top = 16.dp, bottom = 8.dp))
                     SignalCard(Modifier.fillMaxWidth(), padding = PaddingValues(6.dp)) {
@@ -278,7 +424,7 @@ fun SearchScreen(
                         }
                     }
                 }
-            if (query.isNotBlank() && shown.isEmpty() && !showRulesError)
+            if (!showConversations && shown.isEmpty() && !showRulesError)
                 item {
                     Text(
                         if (missingRules) "Chargement des règles…"
@@ -309,6 +455,7 @@ fun SearchScreen(
                         }
                     }
                 }
+                if (kind == SearchKind.CHAT && request != null) passageResults(results, byId)
             }
         }
     }

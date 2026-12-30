@@ -47,6 +47,8 @@ crate::capabilities::operations! {
         "Read coding agents currently available to recover this conversation after a quota block or an Antigravity model capacity, rate limit or request refusal.";
     SwitchChatCodingAgent = "switch_chat_coding_agent", "run", SwitchChatCodingAgentInput => Chat,
         "Recover the same turn after a quota block or an Antigravity model capacity, rate limit or request refusal, retaining its workspace, history and current authorization.";
+    SearchChats = "search_chats", "read", SearchChatsInput => SearchChatsOutput,
+        "Search active conversation titles, messages and proposed plans without marking anything read. All terms must occur in a record. Double quotes keep adjacent words together. Case is ignored, accents matter. Continue with nextCursor even after an empty page. Pass the original query and open set to a hit's anchor to read that passage, or get stale if it changed. Personal group filters require an account.";
     ListChats = "list_chats", "read", ListChatsInput => ListChatsOutput,
         "List active conversations with pagination and optional agent/project filters. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
     GetChat = "get_chat", "read", GetChatInput => GetChatOutput,
@@ -272,6 +274,7 @@ impl ChatOperation {
                 }
                 serde_json::to_value(input)?
             }
+            ChatOperationId::SearchChats => normalize::<SearchChatsInput>(input)?,
             ChatOperationId::ListChats => {
                 let input: ListChatsInput = decode(input)?;
                 if !(1..=100).contains(&input.limit) {
