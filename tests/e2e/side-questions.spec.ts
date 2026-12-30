@@ -10,6 +10,7 @@ import {
   useRelayForHttpMocks,
 } from './fixtures'
 import { expectClearScrollEdge } from './navigation'
+import { mockSpeech, openDictation } from './voice-fixtures'
 
 // The fixture's first reply of a turn, which side questions refer to.
 const reply = 'I’ll trace the component boundaries and keyboard handling'
@@ -57,6 +58,34 @@ test.beforeAll(async ({ workspace }) => {
   const { accounts } = await workspace.api('/api/accounts')
   if (!accounts.some((account: { provider: string }) => account.provider === 'claude'))
     await connectClaude(workspace, 'Side questions', 'fixture-code:side-questions@example.test')
+})
+
+test('opening a docked question stops the microphone and keeps review in the main draft', async ({ page, workspace }) => {
+  const { chat } = await startChat(workspace)
+  try {
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await mockSpeech(page)
+    await signIn(page, `/chats/${chat.id}`)
+    // The remote turn may still be starting. Wait for its actual reply within
+    // the journey budget before measuring the microphone and the two drafts.
+    await page.locator('.activity-message').filter({ hasText: reply }).waitFor({ state: 'visible' })
+    const dialog = await openDictation(page)
+    await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
+    await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+    await (await openOverview(page)).click()
+    const question = page.getByRole('dialog', { name: 'Side questions' }).getByRole('textbox')
+    await question.fill('Side draft')
+    await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+    await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
+    await page.getByRole('button', { name: 'Review', exact: true }).click()
+    await dialog.getByRole('button', { name: 'Insert into draft' }).click()
+    await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('carne et a c p')
+    await expect(question).toHaveValue('Side draft')
+    await expect(await openDictation(page)).toBeVisible()
+  }
+  finally {
+    await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
+  }
 })
 
 test('an earlier response preserves a newer reply draft', async ({ page, workspace }) => {

@@ -273,6 +273,59 @@ impl ReplyBody {
     }
 }
 
+// Like preparation, dictation runs on the node itself. Never forward a
+// recording to the VM controller or a conversation workload.
+async fn dictation(master: &Master<'_>, id: &str, method: &str, command: &Value) -> Result<()> {
+    if !crate::dictation::ready() {
+        return master.send(&End::with_status(id, 503)).await;
+    }
+    if method == "GET" {
+        return master.send(&End::with_status(id, 204)).await;
+    }
+    if method != "POST" || text(command, "body").len() > crate::dictation::MAX_BODY {
+        return master.send(&End::with_status(id, 400)).await;
+    }
+    let Ok(pcm) = STANDARD.decode(text(command, "body")) else {
+        return master.send(&End::with_status(id, 400)).await;
+    };
+
+    master
+        .send(&Head {
+            id,
+            sequence: 0,
+            status: 200,
+            length: None,
+            content_type: "text/plain",
+        })
+        .await?;
+
+    // Each empty acknowledgement checks the manager still has this request.
+    // A revoked identity or cancelled request drops the recognizer immediately.
+    let mut sequence = 1;
+    let task = crate::dictation::recognize(&pcm);
+    tokio::pin!(task);
+    let result = loop {
+        tokio::select! {
+            result = &mut task => break result,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {
+                let heartbeat = Chunk { id, sequence, data: String::new() };
+                tokio::time::timeout(Duration::from_secs(2), master.send(&heartbeat))
+                    .await.map_err(|_| Error::unavailable("Dictation cancelled."))??;
+                sequence += 1;
+            }
+        }
+    };
+    master
+        .send(&End {
+            id,
+            sequence,
+            status: None,
+            done: true,
+            data: result.ok().map(|text| STANDARD.encode(text)),
+        })
+        .await
+}
+
 async fn forward(
     master: &Master<'_>,
     runner: &url::Url,
@@ -284,6 +337,9 @@ async fn forward(
     crate::validation::uuid(id)?;
     let method = text(command, "method");
     let path = text(command, "path");
+    if path == crate::dictation::PATH {
+        return dictation(master, id, method, command).await;
+    }
     if let Some(attempt) = path.strip_prefix("/prepare/") {
         crate::validation::uuid(attempt)?;
         let prepared = tokio::time::timeout(

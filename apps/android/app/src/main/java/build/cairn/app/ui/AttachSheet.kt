@@ -22,8 +22,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.*
@@ -133,6 +135,8 @@ internal suspend fun photoThumbnail(context: Context, uri: Uri): Bitmap? =
 internal fun AttachSheet(
     remaining: Int,
     attach: (uris: List<Uri>, staged: () -> Unit) -> Unit,
+    dictate: (() -> Unit)? = null,
+    annotate: (() -> Unit)? = null,
     hidePaste: ((String) -> Unit)? = null,
     close: () -> Unit,
 ) {
@@ -182,7 +186,12 @@ internal fun AttachSheet(
             done(it)
         }
     ModalBottomSheet(onDismissRequest = close) {
-        Column(Modifier.fillMaxWidth().padding(bottom = 24.dp).testTag("attach-sheet")) {
+        Column(
+            Modifier.fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 24.dp)
+                .testTag("attach-sheet")
+        ) {
             if (hidePaste != null) {
                 AttachmentAction(CairnIcons.Key, "Coller en masquant le texte") {
                     val clipboard =
@@ -197,7 +206,15 @@ internal fun AttachSheet(
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            if (remaining <= 0) return@Column
+            if (remaining <= 0) {
+                if (dictate != null)
+                    AttachmentAction(CairnIcons.Chat, "Dicter en français") {
+                        close()
+                        dictate()
+                    }
+                Text("Huit pièces jointes maximum.", Modifier.padding(16.dp))
+                return@Column
+            }
             LazyRow(
                 Modifier.fillMaxWidth().padding(bottom = 8.dp),
                 contentPadding = PaddingValues(horizontal = 20.dp),
@@ -227,6 +244,16 @@ internal fun AttachSheet(
                         if (selected.size == 1) "Joindre 1 photo"
                         else "Joindre ${selected.size} photos"
                     )
+                }
+            if (dictate != null)
+                AttachmentAction(CairnIcons.Chat, "Dicter en français") {
+                    close()
+                    dictate()
+                }
+            if (annotate != null)
+                AttachmentAction(CairnIcons.Pencil, "Annoter une image") {
+                    close()
+                    annotate()
                 }
             if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
                 AttachmentAction(CairnIcons.Camera, "Appareil photo") {

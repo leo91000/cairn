@@ -129,6 +129,7 @@ export const Undo2 = 'i-lucide-undo-2' as const
 export const Unlink = 'i-lucide-unlink' as const
 export const Import = 'i-lucide-import' as const
 export const File = 'i-lucide-file' as const
+export const Mic = 'i-lucide-mic' as const
 export const Camera = 'i-lucide-camera' as const
 export const Images = 'i-lucide-images' as const
 export const Share2 = 'i-lucide-share-2' as const

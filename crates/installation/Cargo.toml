@@ -135,6 +135,7 @@ jsonc-parser = { version = "0.34", features = [
   "serde"
 ] }
 csv = "1.4"
+unicode-normalization = "0.1"
 html5gum = "0.9.2"
 pulldown-cmark = { version = "0.13", default-features = false }
 

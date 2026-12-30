@@ -12,6 +12,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.TextRange
 import build.cairn.app.analytics.Analytics
 import build.cairn.app.data.*
 import build.cairn.contracts.ChatFallback
@@ -38,6 +39,18 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.encodeToJsonElement
 
 internal const val FIRST_MESSAGE_HANDOFF_MS = 5000L
+
+private fun digest(value: String) =
+    Base64.getEncoder()
+        .encodeToString(MessageDigest.getInstance("SHA-256").digest(value.toByteArray()))
+
+internal fun submissionFingerprint(key: String) = "sha256:${digest(key)}"
+
+private val opaqueKey = Regex("sha256:[A-Za-z0-9+/]{43}=")
+
+/** Migrate old keys without applying a text detector to JSON escapes or keeping the body. */
+private fun restoredSubmissionKey(key: String) =
+    if (key.isEmpty() || opaqueKey.matches(key)) key else submissionFingerprint(key)
 
 /** What the page shows when a message leaves: a send keeps to it until it ends. */
 internal class SendContext(
@@ -86,6 +99,18 @@ private constructor(
     val text by derivedStateOf { field.text.toString() }
     private val draftText by derivedStateOf { safeDraftText(text) }
     val ready by derivedStateOf { review.ready(text) }
+
+    /**
+     * Programmatic edits bypass BasicTextField's input transformation. Apply it in the same edit so
+     * neither the original fragment nor a contextual match enters undo history.
+     */
+    fun insertReviewedText(position: Int, value: String) {
+        field.edit {
+            replace(position, position, value)
+            selection = TextRange(position + value.length)
+            with(review) { transformInput() }
+        }
+    }
 
     /** Where a new conversation starts. */
     var agent by mutableStateOf(draft.target?.agent.orEmpty())
@@ -228,12 +253,13 @@ private constructor(
 
     /** The coding agent a message leaves with, while its files are still on their way. */
     private var sendingProvider = ""
-    private var submissionKey by mutableStateOf(draft.submissionKey)
+    private var submissionKey by mutableStateOf(restoredSubmissionKey(draft.submissionKey))
     private var submissionProvider by mutableStateOf(draft.submissionProvider)
     private var submissionModel by mutableStateOf(draft.submissionModel)
 
     /** [submissionKey] once the conversation has left its model for the fallback. */
-    private var submissionMovedKey by mutableStateOf(draft.submissionMovedKey)
+    private var submissionMovedKey by
+        mutableStateOf(restoredSubmissionKey(draft.submissionMovedKey))
 
     /** The message shown before the conversation confirms it. */
     var outgoing by mutableStateOf(outgoing)
@@ -270,11 +296,56 @@ private constructor(
             agentProposed = agentProposed && page != null,
         )
 
+    /** A rotation snapshot taken during creation can be older than the retained writer. */
+    private fun resumeCreation(held: ChatDraft?) {
+        if (
+            createdId == null &&
+                submissionId.isNotBlank() &&
+                held != null &&
+                held.submissionId == submissionId &&
+                held.target == ConversationTarget(agent, project)
+        )
+            createdId = held.created
+    }
+
+    /** Attempts made after a rotation snapshot must also lock the restored copy. */
+    private fun resumeUploads(held: ChatDraft?) {
+        if (held == null || attachments.none { it.editableImage }) return
+        attachments = attachments.map { image ->
+            if (
+                image.editableImage &&
+                    held.attachments.any {
+                        it.uploadAttempted && it.attachment.id == image.attachment.id
+                    }
+            )
+                image.copy(uploadAttempted = true)
+            else image
+        }
+    }
+
+    private fun acknowledge(receipt: DraftReceipt) {
+        if (submissionId != receipt.id) return
+        val remaining = receipt.remaining(draft(null))
+        if (remaining.text.isEmpty()) field.clearText()
+        review.revoke()
+        review.reconcile(remaining.text)
+        attachments = remaining.attachments
+        rejected = remaining.rejected
+        editing = remaining.editing
+        createdId = null
+        uploadErrors.clear()
+        forgetSubmission()
+    }
+
     fun persist(vm: CairnViewModel, key: String, scope: String, page: String?) {
         val previous = vm.chatDrafts[key]
         val writer = previous?.page
         val replaced = page != null && writer != null && writer != page
-        if (replaced || !vm.canSaveChatDraft(key, scope)) return
+        if (!vm.canSaveChatDraft(key, scope)) return
+        vm.receiptFor(key, submissionId)?.let(::acknowledge)
+        resumeUploads(previous)
+        if (replaced) return
+        if (page != null) resumeCreation(previous)
         val next = draft(page)
         // The last draft written comes last, so its place picks it up again.
         if (previous?.text != next.text || previous.target != next.target) vm.chatDrafts.remove(key)
@@ -387,6 +458,10 @@ private constructor(
         /** What the conversation keeps working toward, when this message sets its goal. */
         objective: String? = null,
     ) {
+        vm.receiptFor(context.draftKey, submissionId)?.let {
+            acknowledge(it)
+            return
+        }
         vm.perform {
             try {
                 sendingDraft(context.draftKey) {
@@ -410,6 +485,10 @@ private constructor(
         require(!plan || context.planAvailable) {
             "Le mode Plan nécessite Codex, Claude Code ou Antigravity. Désactivez Plan pour une demande ordinaire."
         }
+        // A restored page must know the retry identity even if creation or the first
+        // attachment PUT is still waiting for its reply. Draft keys survive both operations.
+        if (context.chatId == null) resumeCreation(vm.chatDrafts[context.draftKey])
+        resumeUploads(vm.chatDrafts[context.draftKey])
         val draftText = text
         val body =
             if (planApproval != null) "Implémente le plan que tu as proposé."
@@ -421,16 +500,13 @@ private constructor(
             editing == null &&
                 !context.held &&
                 (mode == "steer" || (!context.responding && !context.queued))
-        val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
-        upload(vm, chatId)
-        val provider = sendingProvider
         // Keep inheritance live; only explicit choices override the next turn.
         val chosen =
             EditChatMessage(
                 text = delivery,
                 allowSensitiveText = true.takeIf { reviewed },
                 mode = mode,
-                provider = provider,
+                provider = context.provider,
                 model = model,
                 reasoning = reasoning,
                 plan = plan,
@@ -439,48 +515,66 @@ private constructor(
             )
         // The mode is no part of the key: the first try may have started the turn that a second
         // one joins.
-        fun keyOf(message: EditChatMessage): String {
+        // A first draft can move to another agent if access is revoked. Bind its ID
+        // before creation, while the conversation ID itself is still unknown.
+        val destination = context.chatId ?: "${context.draftKey}/$agent"
+        fun keyOf(message: EditChatMessage, target: String = destination): String {
             val asked = wireJson.encodeToJsonElement(message.copy(mode = "queue", provider = ""))
-            // A retry can recognize a reviewed message without persisting the original.
-            val fingerprint =
-                if (reviewed)
-                    Base64.getEncoder()
-                        .encodeToString(
-                            MessageDigest.getInstance("SHA-256")
-                                .digest(asked.toString().toByteArray())
-                        )
-                else asked.toString()
-            return "$chatId/${editing.orEmpty()}/$fingerprint/$planApproval/${objective != null}"
+            // Match both legacy encodings when migrating an outstanding reservation.
+            // Previously only approved clear text was hashed before building the key.
+            val payload = if (reviewed) digest(asked.toString()) else asked.toString()
+            return submissionFingerprint(
+                "$target/${editing.orEmpty()}/$payload/$planApproval/${objective != null}"
+            )
         }
         val key = keyOf(chosen)
         // Another coding agent makes another message. A first try left it to the server when the
         // agent was not read, as this one may: without a choice, it is the same message.
         val repeats =
-            submissionProvider == provider ||
-                (codingAgent.isEmpty() && (submissionProvider.isEmpty() || provider.isEmpty()))
+            submissionProvider == context.provider ||
+                (codingAgent.isEmpty() &&
+                    (submissionProvider.isEmpty() || context.provider.isEmpty()))
+        // Older first-message reservations were made only after conversation creation.
+        // An abandoned conversation no longer has a createdId and must not match here.
+        val created = createdId
+        val legacyDestination =
+            context.chatId == null && created != null && submissionKey == keyOf(chosen, created)
         if (key != submissionKey || !repeats) {
             submissionKey = key
             submissionMovedKey = keyOf(chosen.copy(model = "", reasoning = "", speed = ""))
-            submissionProvider = provider
+            submissionProvider = context.provider
             submissionModel = model
-            submissionId = UUID.randomUUID().toString()
+            if (!legacyDestination || !repeats) submissionId = UUID.randomUUID().toString()
         }
-        val content = chosen.copy(provider = submissionProvider)
-        if (context.chatId == null)
-            vm.draftProgress(context.draftKey, context.open()) {
-                it.copy(
-                    submissionKey = submissionKey,
-                    submissionProvider = submissionProvider,
-                    submissionModel = submissionModel,
-                    submissionMovedKey = submissionMovedKey,
-                    submissionId = submissionId,
-                )
-            }
-        val edited = editing
+        vm.draftProgress(context.draftKey, context.open()) {
+            it.copy(
+                attachments = attachments,
+                submissionKey = submissionKey,
+                submissionProvider = submissionProvider,
+                submissionModel = submissionModel,
+                submissionMovedKey = submissionMovedKey,
+                submissionId = submissionId,
+            )
+        }
+
+        val submitted = draft(page = null)
+        val chatId = context.chatId ?: createdId ?: create(vm, context, plan)
+        upload(vm, context.draftKey, chatId, submitted.attachments)
+        // The conversation can move to a fallback while the files are in flight.
+        val provider = sendingProvider
+        val content =
+            chosen.copy(
+                provider = submissionProvider,
+                model = model,
+                reasoning = reasoning,
+                speed = speed,
+            )
+        val edited = submitted.editing
+        val messageId = submitted.submissionId
         if (edited == null)
             outgoing =
                 ChatMessage(
-                    id = submissionId,
+                    id = messageId,
                     chatId = chatId,
                     text = body,
                     model = content.model,
@@ -488,15 +582,15 @@ private constructor(
                     mode = mode,
                     status = "sending",
                     createdAt = System.currentTimeMillis(),
-                    attachments = attachments.map { it.attachment },
+                    attachments =
+                        attachments.map { it.attachment }.filter { it.id in content.attachmentIds },
                     provider = content.provider,
                     plan = plan,
                     speed = content.speed.orEmpty(),
                 )
-        if (direct && context.chatId != null) context.launch(submissionId)
+        if (direct && context.chatId != null) context.launch(messageId)
         try {
             if (edited == null) {
-                val messageId = submissionId
                 vm.api.sendChatMessage(
                     SendChatMessageInput(
                         chatId = chatId,
@@ -525,13 +619,11 @@ private constructor(
                         "coding_agent" to provider.ifEmpty { null },
                         "mode" to if (direct && mode != "steer") "send" else mode,
                         "plan_mode" to plan,
-                        "attachment_count" to attachments.size,
+                        "attachment_count" to submitted.attachments.size,
                         "plan_approval" to (planApproval != null),
                     ),
                 )
                 if (objective != null) Analytics.track("conversation_goal_set")
-                if (context.resumesOnSend)
-                    vm.api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
             } else
                 vm.api.editChatMessage(
                     EditChatMessageInput(chatId = chatId, messageId = edited, message = content)
@@ -544,10 +636,25 @@ private constructor(
             }
             throw e
         }
-        if (planApproval == null) vm.draftSent(context.draftKey, text.trim(), context.open())
+        val receipt = DraftReceipt(submitted)
+        if (planApproval == null) vm.draftSent(context.draftKey, receipt, context.open())
         context.sent()
-        clear(vm.files)
+        acknowledge(receipt)
+        vm.files.discard(submitted.attachments)
         if (context.chatId == null) opened(vm, context, chatId, plan)
+
+        // Resuming the queue is a separate operation. A refusal must never resurrect
+        // the accepted message or its already uploaded attachments.
+        if (edited == null && context.resumesOnSend) {
+            try {
+                vm.api.setChatPaused(SetChatPausedInput(chatId = chatId, paused = false))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                vm.notify("Message envoyé. La reprise de la file n’a pas été confirmée.")
+                throw e
+            }
+        }
     }
 
     private suspend fun create(vm: CairnViewModel, context: SendContext, plan: Boolean): String {
@@ -579,12 +686,28 @@ private constructor(
     }
 
     /** Uploads the files this conversation does not hold yet. */
-    private suspend fun upload(vm: CairnViewModel, chatId: String) {
-        for (entry in attachments.toList()) {
+    private suspend fun upload(
+        vm: CairnViewModel,
+        draftKey: String,
+        chatId: String,
+        submitted: List<DraftAttachment>,
+    ) {
+        for (entry in submitted) {
             if (entry.localPath == null || entry.attachment.chatId == chatId) continue
             val key = entry.attachment.id
             uploadErrors.remove(key)
             uploadProgress[key] = 0f
+            if (entry.editableImage) {
+                // Commit only this attempt before suspension. Later files may never leave the
+                // device.
+                fun lock(items: List<DraftAttachment>) = items.map {
+                    if (it.attachment.id == key) it.copy(uploadAttempted = true) else it
+                }
+                attachments = lock(attachments)
+                vm.chatDrafts[draftKey]?.let { held ->
+                    vm.chatDrafts[draftKey] = held.copy(attachments = lock(held.attachments))
+                }
+            }
             val uploaded =
                 try {
                     vm.api.upload(
@@ -677,7 +800,11 @@ private constructor(
                 restore = {
                     ComposerState(
                         wireJson.decodeFromString<ChatDraft>(it[1] as String),
-                        checkNotNull(TextFieldState.Saver.restore(checkNotNull(it[0]))),
+                        // Older versions could serialize plain text and undo history.
+                        checkNotNull(TextFieldState.Saver.restore(checkNotNull(it[0]))).let { saved
+                            ->
+                            TextFieldState(safeDraftText(saved.text.toString()), saved.selection)
+                        },
                         outgoing,
                     )
                 },

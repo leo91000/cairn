@@ -55,6 +55,7 @@ pub mod execution;
 
 pub use cairn_installation_core::file_lock;
 
+mod dictation;
 pub mod http;
 mod installation_mcp;
 pub mod live;

@@ -11,6 +11,7 @@ import build.cairn.app.initializeSynchronousWorkManager
 import build.cairn.contracts.ChatFallback
 import build.cairn.contracts.PlanApproval
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.mockwebserver.*
@@ -564,6 +566,370 @@ class ComposerStateTest {
     }
 
     @Test
+    fun `an unacknowledged original stays ineligible for masking after rotation and reopening`() {
+        val image =
+            staged("image")
+                .copy(attachment = file("image").copy(kind = "image", mediaType = "image/png"))
+        val composer = composer(files = listOf(image))
+        assertTrue(image.editableImage)
+        answer = { method, _ -> if (method == "PUT") refusal(500) else null }
+        composer.sendAndWait(context(null))
+
+        assertEquals(1, calls.count { it.first == "PUT" })
+        assertTrue(composer.submissionId.isNotBlank())
+        val saver = ComposerState.saver(null)
+        val saved = with(saver) { SaverScope { true }.save(composer) }
+        val rotated = checkNotNull(saver.restore(checkNotNull(saved)))
+        val reopened = ComposerState(vm.chatDrafts.getValue(KEY))
+        for (page in listOf(rotated, reopened)) {
+            assertTrue(page.uploadErrors.isEmpty())
+            val kept = page.attachments.single()
+            assertEquals(image.attachment.id, kept.attachment.id)
+            assertTrue(kept.uploadAttempted)
+            assertFalse(kept.editableImage)
+        }
+        answer = { _, _ -> null }
+        rotated.sendAndWait(context(null))
+        assertEquals(
+            listOf("image", "image"),
+            calls.filter { it.first == "PUT" }.map { it.second.substringAfterLast('/') },
+        )
+        assertEquals(1, sentIds().size)
+    }
+
+    @Test
+    fun `agent replacement after a lost first reply needs a fresh global message identifier`() {
+        val original = composer()
+        answer = { _, path -> if (path.endsWith("/messages")) refusal(503) else null }
+        original.sendAndWait(context(null, provider = "claude"))
+        val previous = sentIds().single()
+        assertEquals(CREATED, original.createdId)
+        val restored = ComposerState(vm.chatDrafts.getValue(KEY))
+        val next = java.util.UUID.randomUUID().toString()
+        val secondChat = java.util.UUID.randomUUID().toString()
+        restored.changeAgent(next, emptyList())
+        restored.createdId = null
+        answer = { method, path ->
+            if (method == "POST" && path == "/chats")
+                json(wireJson.encodeToString(Chat(id = secondChat)))
+            else null
+        }
+        restored.sendAndWait(context(null, provider = "claude"))
+        assertEquals(2, posts("/chats").size)
+        val retry = posts("/chats/$secondChat/messages").single()
+        assertEquals("Bonjour", retry.getValue("text").jsonPrimitive.content)
+        assertNotEquals(previous, retry.getValue("id").jsonPrimitive.content)
+    }
+
+    @Test
+    fun `rotation during an existing conversation upload preserves both retry identifiers`() =
+        rotateBeforeLostResponse(context(CREATED), pauseCreation = false)
+
+    @Test
+    fun `rotation during a first message upload preserves both retry identifiers`() =
+        rotateBeforeLostResponse(context(null), pauseCreation = false)
+
+    @Test
+    fun `a snapshot taken during creation picks up the retained conversation before retry`() =
+        rotateBeforeLostResponse(context(null), pauseCreation = true)
+
+    @Test
+    fun `a multiline caption surviving rotation reuses the message after a lost response`() =
+        rotateBeforeLostResponse(context(CREATED), pauseCreation = false, multiline = true)
+
+    @Test
+    fun `a legacy multiline retry key migrates without rescanning JSON escapes`() =
+        rotateBeforeLostResponse(
+            context(CREATED),
+            pauseCreation = false,
+            multiline = true,
+            legacy = true,
+        )
+
+    @Test
+    fun `a legacy first message keyed after creation keeps its retry ID`() =
+        rotateBeforeLostResponse(
+            context(null),
+            pauseCreation = false,
+            multiline = true,
+            legacy = true,
+        )
+
+    private fun rotateBeforeLostResponse(
+        context: SendContext,
+        pauseCreation: Boolean,
+        multiline: Boolean = false,
+        legacy: Boolean = false,
+    ) {
+        val image =
+            staged("image")
+                .copy(
+                    attachment = file("image").copy(kind = "image", mediaType = "image/png"),
+                    visualRole = VisualRole.Capture,
+                )
+        val caption = if (multiline) "password=none\nContinuer après." else "Bonjour"
+        val original = composer(caption, listOf(image))
+        val pending = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        answer = { method, path ->
+            if (if (pauseCreation) method == "POST" && path == "/chats" else method == "PUT") {
+                pending.countDown()
+                check(resume.await(20, TimeUnit.SECONDS))
+            }
+            if (method == "POST" && path.endsWith("/messages"))
+                MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
+            else null
+        }
+        val page = PAGE.takeIf { context.chatId == null }
+        original.persist(vm, context.draftKey, vm.draftScope, page)
+        original.send(vm, context, "queue", false)
+        val saver = ComposerState.saver(null)
+        val saved =
+            try {
+                until { pending.count == 0L }
+                open = false
+                assertTrue(original.submissionId.isNotBlank())
+                assertEquals(
+                    original.submissionId,
+                    vm.chatDrafts.getValue(context.draftKey).submissionId,
+                )
+                with(saver) { SaverScope { true }.save(original) }
+            } finally {
+                resume.countDown()
+            }
+        until { !vm.state.value.busy }
+        assertTrue(sentIds().isNotEmpty())
+        val snapshot = checkNotNull(saver.restore(checkNotNull(saved)))
+        val restored =
+            if (legacy) {
+                val message =
+                    build.cairn.contracts.EditChatMessage(
+                        text = caption,
+                        mode = "queue",
+                        provider = "",
+                        model = "",
+                        reasoning = "",
+                        plan = false,
+                        speed = "",
+                        attachmentIds = listOf("image"),
+                    )
+                val key = "$CREATED//${wireJson.encodeToString(message)}/null/false"
+                assertTrue(sensitiveText.containsMatchIn(key))
+                ComposerState(
+                    snapshot.draft(page).copy(submissionKey = key, submissionMovedKey = key)
+                )
+            } else snapshot
+        assertEquals(caption, restored.text)
+        assertFalse(restored.draft(page).submissionKey.contains("password="))
+        assertFalse(restored.draft(page).submissionMovedKey.contains("password="))
+        assertEquals(sentIds().first(), restored.submissionId)
+        assertEquals(!pauseCreation, restored.attachments.single().uploadAttempted)
+        restored.persist(vm, context.draftKey, vm.draftScope, page)
+        assertTrue(restored.attachments.single().uploadAttempted)
+        answer = { _, _ -> null }
+        open = true
+        restored.sendAndWait(context)
+        assertEquals(1, sent)
+        assertEquals(if (context.chatId == null) 1 else 0, posts("/chats").size)
+        assertTrue(sentIds().size >= 2)
+        assertEquals(1, sentIds().distinct().size)
+        assertTrue(
+            calls
+                .filter { it.first == "PUT" }
+                .all { it.second == "/chats/$CREATED/attachments/image" }
+        )
+        for (post in posts("/chats/$CREATED/messages")) {
+            assertEquals(caption, post.getValue("text").jsonPrimitive.content)
+            assertEquals(
+                "image",
+                post.getValue("attachmentIds").jsonArray.single().jsonPrimitive.content,
+            )
+        }
+    }
+
+    @Test
+    fun `a successful upload clears the restored composer and its retained snapshot`() =
+        rotateBeforeAccepted(edit = false)
+
+    @Test
+    fun `a successful upload preserves edits made on the restored page`() =
+        rotateBeforeAccepted(edit = true)
+
+    private fun rotateBeforeAccepted(edit: Boolean) {
+        val sentImage = image("sent-image").copy(visualRole = VisualRole.Capture)
+        val later = if (edit) listOf(image("later")) else emptyList()
+        val caption = "Capture"
+        val nextText = if (edit) "Next message" else ""
+        val original = composer(caption, listOf(sentImage))
+        val pending = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        answer = { method, _ ->
+            if (method == "PUT") {
+                pending.countDown()
+                check(resume.await(20, TimeUnit.SECONDS))
+            }
+            null
+        }
+        original.persist(vm, CREATED, vm.draftScope, null)
+        original.send(vm, context(CREATED), "queue", false)
+        val saver = ComposerState.saver(null)
+        val restored =
+            try {
+                until { pending.count == 0L }
+                open = false
+                val saved = with(saver) { SaverScope { true }.save(original) }
+                val page = checkNotNull(saver.restore(checkNotNull(saved)))
+                assertTrue(page.submissionId.isNotBlank())
+                if (edit) {
+                    page.field.setTextAndPlaceCursorAtEnd(nextText)
+                    page.attachments = page.attachments + later
+                }
+                page.persist(vm, CREATED, vm.draftScope, null)
+                page
+            } finally {
+                resume.countDown()
+            }
+        until { !vm.state.value.busy }
+        assertEquals(1, sent)
+        assertFalse(java.io.File(checkNotNull(sentImage.localPath)).exists())
+        fun assertRemaining(draft: ChatDraft) {
+            assertEquals(nextText, draft.text)
+            assertEquals(later, draft.attachments)
+            assertEquals("", draft.submissionId)
+        }
+        assertRemaining(vm.chatDrafts.getValue(CREATED))
+        // A send event may race the first persistence effect after acknowledgement.
+        val late = ComposerState(restored.draft(null))
+        late.send(vm, context(CREATED), "queue", false)
+        assertFalse(vm.state.value.busy)
+        assertRemaining(late.draft(null))
+        restored.persist(vm, CREATED, vm.draftScope, null)
+        assertRemaining(restored.draft(null))
+        assertRemaining(vm.chatDrafts.getValue(CREATED))
+        assertEquals(
+            caption,
+            posts("/chats/$CREATED/messages").single().getValue("text").jsonPrimitive.content,
+        )
+        if (edit) {
+            assertTrue(java.io.File(checkNotNull(later.single().localPath)).exists())
+            open = true
+            restored.sendAndWait(context(CREATED))
+            assertEquals(2, sentIds().distinct().size)
+            assertEquals(
+                listOf("sent-image", "later"),
+                calls.filter { it.first == "PUT" }.map { it.second.substringAfterLast('/') },
+            )
+        }
+    }
+
+    private fun image(id: String) =
+        staged(id).copy(attachment = file(id).copy(kind = "image", mediaType = "image/png"))
+
+    @Test
+    fun `only images whose upload began are locked after a failure`() {
+        val pages = listOf(image("one"), image("two"))
+        val original = composer(files = pages)
+        answer = { _, path -> if (path == "/chats") refusal(503) else null }
+        original.sendAndWait(context(null))
+        assertEquals(pages, original.imagesForAnnotation(null))
+        answer = { method, _ -> if (method == "PUT") refusal(503) else null }
+        original.sendAndWait(context(null))
+        assertEquals(listOf(pages.last()), original.imagesForAnnotation(null))
+        val reopened = ComposerState(vm.chatDrafts.getValue(KEY))
+        assertEquals(listOf(pages.last()), reopened.imagesForAnnotation(null))
+    }
+
+    @Test
+    fun `a stale page cannot unlock an image attempted after the first PUT`() {
+        val original = composer(files = listOf(image("one"), image("two")))
+        val pending = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        answer = { method, path ->
+            if (method == "PUT" && path.endsWith("/one")) {
+                pending.countDown()
+                check(resume.await(20, TimeUnit.SECONDS))
+            }
+            if (method == "PUT" && path.endsWith("/two")) refusal(503) else null
+        }
+        original.persist(vm, CREATED, vm.draftScope, null)
+        original.send(vm, context(CREATED), "queue", false)
+        val stale =
+            try {
+                until { pending.count == 0L }
+                open = false
+                val snapshot = ComposerState(vm.chatDrafts.getValue(CREATED))
+                assertEquals("two", snapshot.imagesForAnnotation(null).single().attachment.id)
+                snapshot
+            } finally {
+                resume.countDown()
+            }
+        until { !vm.state.value.busy }
+        stale.persist(vm, CREATED, vm.draftScope, null)
+        assertTrue(stale.imagesForAnnotation(null).isEmpty())
+        assertTrue(vm.chatDrafts.getValue(CREATED).attachments.all { it.uploadAttempted })
+    }
+
+    @Test
+    fun `a failed text submission leaves fresh images open for masking`() {
+        val composer = composer()
+        answer = { _, path -> if (path.endsWith("/messages")) refusal(503) else null }
+        composer.sendAndWait(context(null))
+        assertTrue(composer.submissionId.isNotBlank())
+
+        val fresh =
+            staged("fresh")
+                .copy(attachment = file("fresh").copy(kind = "image", mediaType = "image/png"))
+        val attempted = fresh.copy(uploadAttempted = true)
+        val uploaded = fresh.copy(attachment = fresh.attachment.copy(chatId = CREATED))
+        composer.attachments = listOf(attempted, uploaded, fresh)
+        assertEquals(listOf(fresh), composer.imagesForAnnotation(null))
+    }
+
+    @Test
+    fun `reopening a first message keeps its tools with and without typed text`() {
+        val target = ConversationTarget("agent", "project")
+        val voice = VoiceDraft("project", null, null, "draft", 5)
+        vm.dictations.start(KEY, voice, "", { false }) { _, _ -> error("No audio") }
+        val bitmap =
+            android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
+        val capture = VisualDraft(KEY, null, pinned = VisualFrame(bitmap))
+        vm.visualDraft = capture
+        vm.chatDrafts[KEY] = ChatDraft(text = "draft", target = target, page = PAGE)
+        val other = newDraftKey()
+        vm.chatDrafts[other] = ChatDraft(target = target)
+        for (text in listOf("draft", "")) {
+            vm.chatDrafts[KEY] = vm.chatDrafts.getValue(KEY).copy(text = text)
+            val explicit = otherNewDrafts(vm.chatDrafts, other, vm::hasComposerTools).single()
+            val implicit = checkNotNull(draftFor(vm.chatDrafts, target, vm::hasComposerTools))
+            for (key in listOf(explicit.key, implicit)) {
+                assertEquals(KEY, key)
+                val old = vm.chatDrafts.getValue(key).page
+                assertNotEquals(old, vm.claimDraftPage(key, "new page"))
+                assertSame(voice, vm.dictations[KEY])
+                assertSame(capture, vm.visualDraft)
+            }
+        }
+        vm.chatDrafts.remove(KEY)
+        vm.claimDraftPage(KEY, "replacement")
+        assertNull(vm.dictations[KEY])
+        assertNull(vm.visualDraft)
+    }
+
+    @Test
+    fun `a first message handoff retires voice review and pinned captures`() {
+        val voice = VoiceDraft("", null, null, "draft", 5)
+        vm.dictations.start(KEY, voice, "", { false }) { _, _ -> error("No audio") }
+        val bitmap =
+            android.graphics.Bitmap.createBitmap(2, 2, android.graphics.Bitmap.Config.ARGB_8888)
+        vm.visualDraft = VisualDraft(KEY, null, pinned = VisualFrame(bitmap))
+        val sent = ChatDraft(text = "draft", submissionId = "accepted")
+        vm.chatDrafts[KEY] = sent
+        vm.draftSent(KEY, DraftReceipt(sent), open = true)
+        assertNull(vm.dictations[KEY])
+        assertNull(vm.visualDraft)
+    }
+
+    @Test
     fun `a file that fails to upload says so and stops the message`() {
         val composer = composer(files = listOf(staged("one"), staged("two")))
         answer = { method, path ->
@@ -671,6 +1037,28 @@ class ComposerStateTest {
         )
         assertEquals(emptyList<String>(), opened)
         assertTrue(vm.firstMessages.isEmpty())
+    }
+
+    @Test
+    fun `a failed queue resume reports the failure without restoring an accepted image`() {
+        val image = image("accepted-image")
+        val composer = composer("Capture", listOf(image))
+        answer = { _, path -> if (path.endsWith("/pause")) refusal(409) else null }
+        composer.sendAndWait(context(CREATED, resumes = true))
+        assertEquals(1, sent)
+        assertEquals(sentIds().single(), composer.acceptedMessage)
+        assertTrue(composer.isEmpty)
+        assertEquals("", composer.submissionId)
+        assertFalse(vm.chatDrafts.getValue(CREATED).kept)
+        assertFalse(java.io.File(checkNotNull(image.localPath)).exists())
+        assertFalse(vm.state.value.error.isNullOrBlank())
+        assertTrue(vm.state.value.notice.orEmpty().contains("Message envoyé"))
+        composer.field.setTextAndPlaceCursorAtEnd("Suite")
+        composer.sendAndWait(context(CREATED))
+        assertEquals(2, sentIds().distinct().size)
+        assertEquals(1, calls.count { it.first == "PUT" })
+        val last = posts("/chats/$CREATED/messages").last()
+        assertTrue(last["attachmentIds"]?.jsonArray.isNullOrEmpty())
     }
 
     @Test
@@ -815,10 +1203,10 @@ class ComposerStateTest {
                 attachments = listOf(DraftAttachment(file("one"), "/tmp/one")),
                 editing = "queued",
                 submissionId = "id",
-                submissionKey = "key",
+                submissionKey = submissionFingerprint("key"),
                 submissionProvider = "claude",
                 submissionModel = "opus",
-                submissionMovedKey = "moved",
+                submissionMovedKey = submissionFingerprint("moved"),
                 provider = "claude",
                 catalog = "codex",
                 catalogAsked = true,

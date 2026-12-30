@@ -1,5 +1,50 @@
 # Android 0.6.0 / web parity
 
+## French dictation and visual context
+
+The + menu offers French dictation and an image editor. Dictation uses the
+Android on-device recognizer on Android 12 or later and requires a French
+language pack. Web requires browser support for local speech recognition.
+In an existing conversation an owner can instead select a transcription node.
+Both clients ask again after recording, before any sound leaves the device.
+There is no automatic change of destination. The microphone stops when the
+conversation closes. The original, editable suggestion and insertion point
+stay with its draft. Vocabulary is local to the account, installation and
+project. Android seals it with a device key. The lexicon is optional, with
+up to 64 distinct literal aliases. Queued message edits do not offer dictation.
+Both clients protect transcript and image comment pastes and check for secrets
+before and after vocabulary corrections.
+
+Detected credentials cannot be saved as vocabulary, whether in an alias, its
+replacement or the complete entry. Android removes likely secrets from the
+transcript, corrected text and visual comments before displaying or retaining
+them. The composer checks these insertions again in context and revokes any
+prior approval to include a masked passage. A restored draft keeps the
+markers but cannot recover their values or reuse an earlier approval.
+
+Both clients can mark a region, pick a historical element when Live provides
+its bounds, mask pixels, crop, zoom, undo and add a comment. A browser Live
+session can be resized explicitly for phone, tablet or desktop capture.
+Android offers an image picker and a comparison pin before attaching. Web
+compares two images already staged in the draft. Both clients use PNG, JPG,
+JPEG, WebP or GIF extensions when the import provides no specific media type.
+Image numbers follow the recipient's mosaic, including reused images.
+Android decodes large images
+with sampling above four megapixels to bound peak bitmap memory. All edits
+use the displayed bitmap's coordinates. The exported PNG contains only the
+flattened pixels. Review and editing are local. Only the normal composer
+send action uploads attachments and text. A device's microphone, original
+images and unsent drafts are never exposed to installation tools.
+
+On Android each flattened image receives a generated name, retained when
+editing again. Captions reference that name and the comparison role. Once
+an upload has been attempted, its source is no longer editable. Android
+reserves the message and attachment identifiers before the first network
+request so rotating during creation or upload keeps the same retry identity.
+
+VoiceComposerTest and VisualDraftTest use synthetic input. ImagePasteCases
+exercises the native UI on both Robolectric and Android instrumentation.
+
 ## Conversation code review (2026-12-29)
 
 Both clients open a private review from the conversation, grouped by repository

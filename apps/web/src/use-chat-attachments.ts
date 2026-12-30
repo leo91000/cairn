@@ -1,20 +1,28 @@
 import type { Ref } from 'vue'
 import type { ChatAttachment } from '../../../packages/contracts/chats'
 import type { DraftState } from './attachments'
+import type { VisualSource } from './visual-context'
 import {
   computed,
   onBeforeUnmount,
   provide,
+  reactive,
   ref,
 } from 'vue'
 import { apiUpload } from './api'
 import { reuseAttachmentKey } from './attachment-media'
 import {
   isImage,
+  isRasterImport,
   MAX_ATTACHMENTS,
   MAX_MESSAGE_SIZE,
   validateSelection,
 } from './attachments'
+
+export interface ImageExport {
+  source: VisualSource
+  file: File
+}
 
 interface Composer {
   busy: Ref<boolean>
@@ -36,19 +44,30 @@ export function useChatAttachments({
   // Per-item upload state: uploading during send, failed (retried by the next send), or rejected locally.
   const attachmentStates = ref<Record<string, DraftState>>({})
   const files = new Map<string, File>()
+  // A failed upload may have reached the server. Redaction is only offered
+  // before the first attempt so its promise about the original remains true.
+  const attempted = reactive(new Set<string>())
+  const editableImages = computed(() => attachments.value.filter(item =>
+    item.kind === 'image' && !!previews.value[item.id] && files.has(item.id) && !attempted.has(item.id)))
+  const imageSource = (id: string) => files.get(id)
   // The conversation each file was stored in: another one needs its own copy.
   const uploaded = new Map<string, string>()
   const dragging = ref(0)
   // Rejected files must be removed before sending; nothing is sent while a file uploads.
   const attachmentsBlocked = computed(() => Object.values(attachmentStates.value).some(item => item.status === 'rejected' || item.status === 'uploading'))
 
-  function removeAttachment(id: string) {
+  function releaseFile(id: string) {
     if (previews.value[id])
       URL.revokeObjectURL(previews.value[id])
     delete previews.value[id]
     delete attachmentStates.value[id]
     files.delete(id)
+    attempted.delete(id)
     uploaded.delete(id)
+  }
+
+  function removeAttachment(id: string) {
+    releaseFile(id)
     attachments.value = attachments.value.filter(attachment => attachment.id !== id)
   }
 
@@ -74,7 +93,7 @@ export function useChatAttachments({
         id,
         name: file.name || 'pasted-image.png',
         size: file.size,
-        kind: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type) ? 'image' : 'file',
+        kind: isRasterImport(file) ? 'image' : 'file',
         mediaType: file.type,
         chatId: '',
         digest: '',
@@ -90,6 +109,76 @@ export function useChatAttachments({
         previews.value[id] = URL.createObjectURL(file)
       attachments.value.push(attachment)
     }
+  }
+
+  // Prepare the entire selection before replacing anything. Both comparison
+  // images must still be editable and fit together in the current draft.
+  function saveImages(images: ImageExport[]) {
+    if (busy.value || !canAdd())
+      return 'Draft unavailable.'
+
+    const replaced = new Set<string>()
+    for (const { source } of images) {
+      if (!source.id)
+        continue
+      if (replaced.has(source.id) || files.get(source.id) !== source.file || !editableImages.value.some(item => item.id === source.id))
+        return 'The original image is no longer editable.'
+      replaced.add(source.id)
+    }
+
+    const remaining = attachments.value.filter(item => !replaced.has(item.id))
+    const selection = validateSelection(remaining.map(item => ({
+      size: item.size,
+      rejected: attachmentStates.value[item.id]?.status === 'rejected',
+    })), images.map(image => image.file))
+    const problem = selection.error || selection.rejected.find(reason => reason)
+    if (problem)
+      return problem
+
+    const staged: (ImageExport & { id: string, preview: string })[] = []
+    try {
+      for (const { source, file } of images) {
+        if (source.file !== file) {
+          staged.push({
+            source,
+            file,
+            id: crypto.randomUUID(),
+            preview: URL.createObjectURL(file),
+          })
+        }
+      }
+    }
+    catch {
+      for (const { preview } of staged)
+        URL.revokeObjectURL(preview)
+      return 'Could not prepare image previews.'
+    }
+
+    const next = [...attachments.value]
+    for (const {
+      source,
+      file,
+      id,
+      preview,
+    } of staged) {
+      const position = source.id ? next.findIndex(item => item.id === source.id) : next.length
+      if (source.id)
+        releaseFile(source.id)
+      files.set(id, file)
+      previews.value[id] = preview
+      next.splice(position, source.id ? 1 : 0, {
+        id,
+        name: file.name,
+        size: file.size,
+        kind: 'image',
+        mediaType: file.type,
+        chatId: '',
+        digest: '',
+        createdAt: 0,
+      })
+    }
+
+    attachments.value = next
   }
 
   // An attachment already sent in this chat goes back into the draft as the same record; it has
@@ -141,8 +230,11 @@ export function useChatAttachments({
   async function uploadAttachments(chatId: string, selectedAttachments: ChatAttachment[], currentComposition: () => boolean) {
     // Items without a local file (reused or already sent records) are never uploaded again.
     const pendingUploads = selectedAttachments.filter(attachment => files.has(attachment.id) && uploaded.get(attachment.id) !== chatId)
-    for (const attachment of pendingUploads)
+    for (const attachment of pendingUploads) {
+      attempted.add(attachment.id)
       attachmentStates.value[attachment.id] = { status: 'uploading' }
+    }
+
     const results = await Promise.allSettled(pendingUploads.map(async (attachment) => {
       try {
         const saved = await apiUpload<ChatAttachment>(`/chats/${chatId}/attachments/${attachment.id}?name=${encodeURIComponent(attachment.name)}`, files.get(attachment.id)!, {
@@ -177,6 +269,9 @@ export function useChatAttachments({
     attachmentStates,
     dragging,
     attachmentsBlocked,
+    editableImages,
+    imageSource,
+    saveImages,
     removeAttachment,
     clearAttachments,
     addFiles,
