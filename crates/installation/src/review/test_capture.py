@@ -1014,6 +1014,59 @@ class Capture(unittest.TestCase):
         self.assertIn("incomplete", str(view["warnings"]))
         self.assertNotIn("imports excluded", str(view["warnings"]))
 
+    def check_detached_rebase_attachment(self, replay):
+        self.prepare_detached_rebase(replay)
+        self.write("b.txt", "local\n")
+        committed = self.commit("Local work")
+        detached = self.after("progress")
+        self.assertEqual(["b.txt"], [f["path"] for f in detached["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], detached["warnings"])
+
+        self.git("switch", "-c", "ready")
+        attached = self.after("progress")
+        self.assertEqual(committed, attached["head"])
+        self.assertEqual(detached["files"], attached["files"])
+        self.assertEqual(detached["warnings"], attached["warnings"])
+        self.write("upstream.txt", "local follow-up\n")
+        self.commit("Edit imported file after attachment")
+        final = self.after()
+        self.assertEqual(["b.txt", "upstream.txt"], [f["path"] for f in final["files"]])
+        self.assertEqual(["incoming", "local follow-up"], [line["text"] for line in final["files"][1]["lines"]])
+        self.assertEqual(detached["warnings"], final["warnings"])
+
+    def test_detached_fast_forward_rebase_can_attach_after_local_commit(self):
+        self.check_detached_rebase_attachment(replay=False)
+
+    def test_detached_replayed_topic_can_attach_after_local_commit(self):
+        self.check_detached_rebase_attachment(replay=True)
+
+    def test_detached_rebase_attachment_before_local_commit_survives_rename(self):
+        self.prepare_detached_rebase(replay=True)
+        self.git("checkout", "-b", "ready")
+        self.git("branch", "-m", "renamed")
+        self.git("switch", "-c", "another")
+        self.write("b.txt", "local\n")
+        self.commit("Local work")
+        view = self.after()
+        self.assertEqual(["b.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_detached_rebase_requires_evidence_of_attachment(self):
+        self.prepare_detached_rebase(replay=True)
+        self.git("switch", "-c", "ready")
+        self.git("reflog", "delete", "HEAD@{0}")
+        self.write("b.txt", "local\n")
+        view = self.after()
+        self.assertIn("incomplete", str(view["warnings"]))
+        self.assertEqual(["b.txt", "upstream.txt"], [f["path"] for f in view["files"]])
+
+    def test_detached_rebase_does_not_assume_checkout_of_another_commit_is_attachment(self):
+        self.prepare_detached_rebase(replay=True)
+        self.git("switch", "main")
+        view = self.after()
+        self.assertIn("incomplete", str(view["warnings"]))
+        self.assertNotIn("imports excluded", str(view["warnings"]))
+
     def prepare_octopus(self, names, shared=False, overlap=False):
         base = self.root
         if shared:

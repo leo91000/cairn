@@ -1054,25 +1054,38 @@ def unpaired_rebase(target, previous, replay, parents, head):
             return original, head
 
     # A detached rebase has no branch update or finish record. ORIG_HEAD
-    # can survive ordinary commits. Verify the entire linear suffix, using
-    # the last pick (or just the target for a fast-forward) as the result.
-    if git("symbolic-ref", "-q", "HEAD", status=(0, 1)):
-        raise Unavailable
+    # can survive ordinary commits and switching to a branch at the same
+    # commit. Verify this suffix without moving the observed rebase result.
     original = resolve("ORIG_HEAD")
     if not original:
         raise Unavailable
     cursor = result = target
-    committed = False
+    branch = None
+    finished = False
     for sha, action in reversed(replay):
+        if sha == cursor:
+            checkout = re.fullmatch(rb"checkout: moving from (\S+) to (\S+)", action)
+            rename = BRANCH_RENAME.fullmatch(action)
+            if checkout and checkout[1] in (cursor.encode(), branch):
+                branch = checkout[2]
+            elif rename and branch and rename[1] == b"refs/heads/" + branch:
+                branch = rename[2].removeprefix(b"refs/heads/")
+            else:
+                raise Unavailable
+            finished = True
+            continue
         if parents.get(sha) != [cursor]:
             raise Unavailable
         if action.startswith(b"commit: "):
-            committed = True
-        elif not committed and re.match(rb"^(?:rebase|pull(?: .+?)?) \((?:pick|continue|reword)\):", action):
+            finished = True
+        elif not finished and re.match(rb"^(?:rebase|pull(?: .+?)?) \((?:pick|continue|reword)\):", action):
             result = sha
         else:
             raise Unavailable
         cursor = sha
+    attached = git("symbolic-ref", "-q", "HEAD", status=(0, 1)).strip()
+    if attached and (not branch or attached != b"refs/heads/" + branch):
+        raise Unavailable
     if cursor != head or (original != previous and
                           (previous != target or result == target or original == target)):
         raise Unavailable
