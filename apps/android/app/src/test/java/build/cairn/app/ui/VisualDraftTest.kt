@@ -1,24 +1,148 @@
 package build.cairn.app.ui
 
+import android.app.Application
+import android.content.ContentProvider
+import android.content.ContentValues
+import android.database.MatrixCursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.compose.ui.unit.IntSize
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.io.ByteArrayOutputStream
+import java.io.File
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowContentResolver
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class VisualDraftTest {
+    class Imports : ContentProvider() {
+        override fun onCreate() = true
+
+        override fun getType(uri: Uri) = uri.getQueryParameter("type")
+
+        override fun query(
+            uri: Uri,
+            projection: Array<out String>?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+            sortOrder: String?,
+        ) =
+            MatrixCursor(arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)).apply {
+                addRow(arrayOf(uri.lastPathSegment, null))
+            }
+
+        override fun insert(uri: Uri, values: ContentValues?): Uri? = null
+
+        override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?) = 0
+
+        override fun update(
+            uri: Uri,
+            values: ContentValues?,
+            selection: String?,
+            selectionArgs: Array<out String>?,
+        ) = 0
+    }
+
+    @Test
+    fun unknownProviderTypesUseTheImageNameOrClipboardHintAndStillRequireDecoding() = runBlocking {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val files = Files(app)
+        val provider = Robolectric.buildContentProvider(Imports::class.java).create().get()
+        ShadowContentResolver.registerProviderInternal("imports", provider)
+        val bitmap = Bitmap.createBitmap(12, 8, Bitmap.Config.ARGB_8888)
+        val png =
+            ByteArrayOutputStream()
+                .also { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                .toByteArray()
+
+        suspend fun stage(
+            name: String,
+            mime: String?,
+            pasted: String? = null,
+            bytes: ByteArray = png,
+        ): DraftAttachment {
+            val uri =
+                Uri.Builder()
+                    .scheme("content")
+                    .authority("imports")
+                    .appendPath(name)
+                    .apply { if (mime != null) appendQueryParameter("type", mime) }
+                    .build()
+            shadowOf(app.contentResolver).registerInputStreamSupplier(uri) { bytes.inputStream() }
+            return files.stage(uri, pasted)
+        }
+
+        val generic = "application/octet-stream"
+        val missing = stage("Name.PnG", null)
+        val blank = stage("blank.png", "  ")
+        val unknown = stage("generic.PNG", " Application/Octet-Stream ; x=1")
+        val pasted = stage("pasted", generic, "Image/PNG; x=1")
+        val explicit = stage("text.png", "text/plain", "image/png")
+        val corrupt = stage("broken.png", generic, bytes = byteArrayOf(1, 2))
+        val images = listOf(missing, blank, unknown, pasted)
+        assertEquals("Name.PnG", missing.attachment.name)
+        assertEquals(generic, missing.attachment.mediaType)
+        assertEquals("image/png", pasted.attachment.mediaType)
+        assertEquals("text/plain", explicit.attachment.mediaType)
+        assertFalse(explicit.editableImage)
+        for (image in images) {
+            assertEquals("image", image.attachment.kind)
+            assertTrue(image.editableImage)
+            assertFalse(image.copy(uploadAttempted = true).editableImage)
+            assertFalse(
+                image.copy(attachment = image.attachment.copy(chatId = "sent")).editableImage
+            )
+            val actual = File(checkNotNull(image.localPath)).readBytes()
+            assertArrayEquals(png, actual)
+            assertEquals(12, decodeFrame(actual).width)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            decodeFrame(File(checkNotNull(corrupt.localPath)).readBytes())
+        }
+        files.discard(images + explicit + corrupt)
+    }
+
+    @Test
+    fun annotationCandidatesUseNarrowExtensionsAndTheirFullImageMosaicPositions() {
+        fun local(name: String) =
+            DraftAttachment(ChatAttachment(id = name, name = name), localPath = name)
+        val names = listOf("a.JpG", "b.jPeg", "c.WEBP", "d.gif", "e.png")
+        assertTrue(names.all { local(it).editableImage })
+        assertFalse(
+            listOf("file", "a.svg", ".png", "fake.png.txt", "a.bmp").any { local(it).editableImage }
+        )
+        val first = local("a.PNG")
+        val second = local("b.jpg")
+        val reused =
+            DraftAttachment(ChatAttachment(id = "prior", name = "old.gif", chatId = "sent"))
+        val attempted = local("c.WEBP").copy(uploadAttempted = true)
+        val tray = listOf(local("doc.pdf"), reused, first, attempted, local("notes.txt"), second)
+        val composer = ComposerState(ChatDraft(attachments = tray))
+        assertEquals(listOf(first, second), composer.imagesForAnnotation(null))
+        val pinned =
+            VisualFrame(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888), replacing = first)
+        assertEquals(
+            listOf(second),
+            composer.imagesForAnnotation(VisualDraft("chat", null, pinned = pinned)),
+        )
+        assertEquals(2, composer.imageOrdinal(first))
+        assertEquals(4, composer.imageOrdinal(second))
+    }
+
     @Test
     fun croppedPreviewsFitBothAxesAtNormalAndMaximumZoom() {
         fun frame(width: Int, height: Int) =

@@ -26,7 +26,10 @@ Both clients can mark a region, pick a historical element when Live provides
 its bounds, mask pixels, crop, zoom, undo and add a comment. A browser Live
 session can be resized explicitly for phone, tablet or desktop capture.
 Android offers an image picker and a comparison pin before attaching. Web
-compares two images already staged in the draft. Android decodes large images
+compares two images already staged in the draft. Both clients use PNG, JPG,
+JPEG, WebP or GIF extensions when the import provides no specific media type.
+Image numbers follow the recipient's mosaic, including reused images.
+Android decodes large images
 with sampling above four megapixels to bound peak bitmap memory. All edits
 use the displayed bitmap's coordinates. The exported PNG contains only the
 flattened pixels. Review and editing are local. Only the normal composer

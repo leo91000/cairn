@@ -159,6 +159,12 @@ internal fun ComposerState.imagesForAnnotation(visual: VisualDraft?) = attachmen
     it.editableImage && it !in visual?.originals.orEmpty()
 }
 
+/** Number the full recipient mosaic, including reused and already pinned images. */
+internal fun ComposerState.imageOrdinal(image: DraftAttachment) =
+    attachments
+        .filter { it.attachment.family == AttachmentFamily.IMAGE }
+        .indexOfFirst { it.attachment.id == image.attachment.id } + 1
+
 @Composable
 internal fun DraftImageAction(
     vm: CairnViewModel,
@@ -214,7 +220,7 @@ internal fun DraftImageAction(
                 Column(Modifier.verticalScroll(rememberScrollState())) {
                     images.forEach { image ->
                         TextButton({ open(image) }, enabled = enabled) {
-                            val index = composer.attachments.indexOf(image) + 1
+                            val index = composer.imageOrdinal(image)
                             Text("$index · ${image.attachment.name}")
                         }
                     }

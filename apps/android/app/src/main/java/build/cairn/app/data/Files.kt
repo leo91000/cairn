@@ -18,6 +18,21 @@ enum class VisualRole(val caption: String) {
     After("Après"),
 }
 
+private val editableMediaTypes = setOf("image/png", "image/jpeg", "image/webp", "image/gif")
+private val editableExtensions = setOf("png", "jpg", "jpeg", "webp", "gif")
+
+private fun String?.baseMediaType() = orEmpty().substringBefore(';').trim().lowercase()
+
+private fun String.isGenericMediaType() = isEmpty() || this == "application/octet-stream"
+
+/** An import hint only. The editor still decodes and bounds the original bytes before use. */
+private fun isRasterImport(name: String, mediaType: String): Boolean {
+    val type = mediaType.baseMediaType()
+    if (!type.isGenericMediaType()) return type in editableMediaTypes
+    return name.lastIndexOf('.') > 0 &&
+        name.substringAfterLast('.').lowercase() in editableExtensions
+}
+
 @Serializable
 data class DraftAttachment(
     val attachment: ChatAttachment,
@@ -30,9 +45,9 @@ data class DraftAttachment(
     val editableImage: Boolean
         get() =
             localPath != null &&
-                attachment.kind == "image" &&
                 attachment.chatId.isEmpty() &&
-                !uploadAttempted
+                !uploadAttempted &&
+                isRasterImport(attachment.name, attachment.mediaType)
 }
 
 const val MAX_ATTACHMENT_BYTES = 10L * 1024 * 1024
@@ -92,8 +107,12 @@ class Files(private val context: Context) {
     suspend fun stage(uri: Uri, mediaType: String? = null): DraftAttachment =
         withContext(Dispatchers.IO) {
             val expectedGeneration = synchronized(cacheLock) { generation }
+            val reported = context.contentResolver.getType(uri)
+            val pasted = mediaType.baseMediaType()
             val mime =
-                context.contentResolver.getType(uri) ?: mediaType ?: "application/octet-stream"
+                if (reported.baseMediaType().isGenericMediaType() && pasted in editableMediaTypes)
+                    pasted
+                else reported ?: mediaType ?: "application/octet-stream"
             var name =
                 if (mime.startsWith("image/"))
                     "image.${mime.substringAfter('/').substringBefore('+')}"
@@ -146,12 +165,7 @@ class Files(private val context: Context) {
                         name = name,
                         size = total.toInt(),
                         mediaType = mime,
-                        kind =
-                            if (
-                                mime in listOf("image/png", "image/jpeg", "image/webp", "image/gif")
-                            )
-                                "image"
-                            else "file",
+                        kind = if (isRasterImport(name, mime)) "image" else "file",
                     ),
                     file.path,
                 )
