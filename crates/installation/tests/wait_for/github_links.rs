@@ -788,6 +788,70 @@ async fn a_refresh_with_partial_recovery_does_not_repeat_the_other_failures() {
 }
 
 #[tokio::test]
+async fn a_terminal_pull_wait_withdraws_stale_evidence_and_recovers_before_dispatch() {
+    for terminal in ["MERGED", "CLOSED"] {
+        let f = Fixture::new().await;
+        f.finish().await;
+        conflict(&f).await;
+        let mut request = wait(&f).await;
+        request["events"] = json!(["reviews", "merged", "closed"]);
+        change(&f, "alice", request).await;
+
+        let mut node = pr_checks::follow_pr();
+        node["reviewDecision"] = "APPROVED".into();
+        node["latestOpinionatedReviews"]["nodes"] = json!([{
+            "id": "approval", "state": "APPROVED", "commit": { "oid": SHA },
+        }]);
+        if terminal == "CLOSED" {
+            node["state"] = terminal.into();
+        }
+        f.github.state(&json!({ "pr": node }));
+        conditions::poll_once(&f.s).await.unwrap();
+        let before = f.s.chat_detail(&f.chat).await.unwrap();
+        let observed = &before["wakeup"]["observation"];
+        assert_eq!(
+            observed["state"],
+            if terminal == "CLOSED" {
+                "closed"
+            } else {
+                "completed"
+            }
+        );
+        assert_eq!(observed["pluginResult"]["review"], "approved");
+
+        node["state"] = terminal.into();
+        for unavailable in [false, true, false] {
+            if unavailable {
+                node["latestOpinionatedReviews"]["nodes"][0]["state"] = "DISMISSED".into();
+            }
+            f.github
+                .state(&json!({ "pr": node, "graphqlError": unavailable }));
+            change(&f, "alice", item(&f, "refresh")).await;
+            poll_once(&f.s).await.unwrap();
+            let ready = f.s.chat_detail(&f.chat).await.unwrap();
+            let observation = &ready["wakeup"]["observation"];
+            let result = &observation["pluginResult"];
+            if unavailable {
+                assert_eq!(observation["state"], "unavailable", "{observation}");
+                assert!(result["baseline"].is_null());
+                assert!(result["review"].is_null());
+            } else {
+                assert_eq!(observation["state"], "closed", "{observation}");
+                assert_eq!(result["status"], terminal.to_ascii_lowercase());
+            }
+        }
+
+        assert!(f.tick().await["wakeup"].is_null());
+        let resumed = f.resumed_observation().await;
+        assert!(
+            resumed.contains(&terminal.to_ascii_lowercase()),
+            "{resumed}"
+        );
+        assert!(!resumed.contains("approved"), "{resumed}");
+    }
+}
+
+#[tokio::test]
 async fn a_refresh_withdraws_approval_while_a_ready_wait_is_held() {
     for unavailable in [false, true] {
         let f = Fixture::new().await;

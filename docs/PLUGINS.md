@@ -1102,7 +1102,9 @@ and only reports approval with complete, current-head evidence and GitHub's
 aggregate approval. The PR read checks the head and base again after observing
 required checks, with the same limits as `github_pr_checks`. At most 100
 results appear in `checkDetails`, failures first, subject to the 64 KiB
-observation limit. `checksTruncated` flags omitted detail. When branch rules
+observation limit. Required checks that have yet to report appear as
+`type: "missing"` with `state: "pending"`. `checksTruncated` flags omitted detail.
+When branch rules
 or checks are unreadable, `checks` stays `unknown` and other readable changes
 can still arrive. A lost webhook does not stop regular observation. A state
 that appears and disappears between reads may go unobserved.

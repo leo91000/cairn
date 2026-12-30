@@ -1716,7 +1716,7 @@ fn reconcile_refresh(
             if !slot
                 .observation
                 .as_ref()
-                .is_some_and(|o| o.state == "completed")
+                .is_some_and(|o| matches!(o.state.as_str(), "completed" | "closed"))
             {
                 continue;
             }
@@ -1823,11 +1823,19 @@ fn reconcile_refresh(
                 || contradicted("review", "approved", snapshot.review.as_deref())
                 || (checks_only(member) && snapshot.status != "open")
                 || contradicted("mergeable", "mergeable", snapshot.mergeable.as_deref())
-                || contradicted("status", "open", Some(&snapshot.status));
+                || ["open", "closed", "merged"]
+                    .iter()
+                    .any(|status| contradicted("status", status, Some(&snapshot.status)));
             if !invalidated && !recovered {
                 continue;
             }
-            result["state"] = "completed".into();
+            // Only a watch has terminal semantics. A one-shot snapshot
+            // inside an all-group still completes on a closed PR.
+            let terminal = snapshot.status != "open"
+                && request["events"]
+                    .as_array()
+                    .is_some_and(|events| !events.is_empty());
+            result["state"] = if terminal { "closed" } else { "completed" }.into();
             result["message"] = if recovered {
                 "GitHub responded again after an outage. The original triggers are historical. Verify the current state before acting."
             } else {

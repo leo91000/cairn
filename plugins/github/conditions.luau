@@ -434,6 +434,13 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
         elseif pending > 0 then "pending"
         elseif #selected == 0 and count(required) == 0 then "no_required_checks"
         else "success"
+    -- Follow reports use a single bounded list. An unposted requirement
+    -- competes for space with other pending checks, ahead of passes.
+    if input.follow then
+        for _, name in missing do
+            table.insert(selected, { name = name, type = "missing", state = "pending" })
+        end
+    end
     table.sort(selected, function(a, b)
         if PRIORITY[a.state] ~= PRIORITY[b.state] then
             return PRIORITY[a.state] < PRIORITY[b.state]

@@ -445,6 +445,38 @@ fn follow(f: &Fixture, kind: &str) -> Value {
 }
 
 #[tokio::test]
+async fn follow_shows_unposted_requirements_alongside_failures_and_counts_them_towards_the_limit() {
+    for count in [1, 100] {
+        let f = Fixture::new().await;
+        let mut node = follow_pr();
+        let mut failed = check("CI", "COMPLETED", Some("FAILURE"), true);
+        failed["id"] = "run-1".into();
+        let missing: Vec<_> = (0..count).map(|i| format!("missing-{i}")).collect();
+        let names = missing.iter().map(String::as_str).collect::<Vec<_>>();
+        let required = pr(&[failed], &names);
+        node["baseRef"] = required["baseRef"].clone();
+        node["commits"] = required["commits"].clone();
+        f.github.state(&json!({ "pr": node }));
+
+        let snapshot = f.schedule(follow(&f, "pull")).await;
+        let result = &snapshot["observation"]["pluginResult"];
+        assert_eq!(result["checks"], "failure", "{result}");
+        assert_eq!(result["checkDetails"][0]["name"], "CI");
+        assert_eq!(
+            result["checkDetails"][1],
+            json!({
+                "name": "missing-0", "type": "missing", "state": "pending",
+            })
+        );
+        assert_eq!(
+            result["checkDetails"].as_array().unwrap().len(),
+            (count + 1).min(100)
+        );
+        assert_eq!(result["checksTruncated"], count == 100);
+    }
+}
+
+#[tokio::test]
 async fn follow_combines_required_failures_and_a_conflict_once_across_restart() {
     let f = Fixture::new().await;
     let mut node = follow_pr();
