@@ -32,7 +32,7 @@ import {
   Search,
   X,
 } from '../icons'
-import { findCatalogModel, isClaudeDirectDefaultAlias } from '../model-selection'
+import { findCatalogModel, isClaudeDirectDefaultAlias, sameAcpInstance } from '../model-selection'
 import { modelCatalogs } from '../models'
 import {
   effectiveSpeed,
@@ -81,7 +81,16 @@ const model = defineModel<string>('model', { default: '' })
 const reasoning = defineModel<string>('reasoning', { default: '' })
 const speed = defineModel<string>('speed', { default: '' })
 
-const providers = (Object.keys(codingAgents) as Provider[]).map(value => ({ value, ...codingAgents[value], ...brands[value] }))
+const allProviders = (Object.keys(codingAgents) as Provider[]).map(value => ({ value, ...codingAgents[value], ...brands[value] }))
+// ACP binds the agent to an instance. Neither a chat switch nor a fallback can transfer that grant.
+const providers = computed(() => allProviders.filter(({ value }) => {
+  if (props.purpose === 'fallback')
+    return value !== 'acp'
+  if (props.variant === 'field')
+    return true
+  const assigned = props.savedAssistant?.provider ?? provider.value
+  return assigned === 'acp' ? value === 'acp' : value !== 'acp'
+}))
 const order = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']
 const id = useId()
 const trigger = ref<HTMLButtonElement>()
@@ -105,14 +114,14 @@ const modelSource = computed(() => provider.value === 'opencode'
     })
 const disconnected = computed(() => catalog.value.connected === false)
 const reload = () => modelCatalogs[provider.value].load()
-const current = computed(() => providers.find(item => item.value === provider.value) ?? providers[0])
+const current = computed(() => allProviders.find(item => item.value === provider.value) ?? allProviders[0])
 // A chat can return to its saved agent even if that agent's account went away.
 const retainedProvider = (value: Provider) => value === props.savedAssistant?.provider || (!props.requireConnection && value === provider.value)
-const offered = computed(() => providers.filter(item => retainedProvider(item.value) || modelCatalogs[item.value].catalog.connected !== false))
-const unconnected = computed(() => providers.filter(item => !offered.value.includes(item)))
-const refreshing = computed(() => providers.some(item => modelCatalogs[item.value].connection.loading))
-const checkingConnections = computed(() => providers.some(item => !retainedProvider(item.value) && modelCatalogs[item.value].connection.loading))
-const connectionsCheckFailed = computed(() => providers.some(({ value }) => {
+const offered = computed(() => providers.value.filter(item => retainedProvider(item.value) || modelCatalogs[item.value].catalog.connected !== false))
+const unconnected = computed(() => providers.value.filter(item => !offered.value.includes(item)))
+const refreshing = computed(() => providers.value.some(item => modelCatalogs[item.value].connection.loading))
+const checkingConnections = computed(() => providers.value.some(item => !retainedProvider(item.value) && modelCatalogs[item.value].connection.loading))
+const connectionsCheckFailed = computed(() => providers.value.some(({ value }) => {
   const { connection } = modelCatalogs[value]
   return !retainedProvider(value) && !connection.loading && connection.failed
 }))
@@ -124,7 +133,7 @@ function canChooseProvider(value: Provider) {
 
 function refreshConnections() {
   requested.clear()
-  for (const item of providers)
+  for (const item of providers.value)
     void modelCatalogs[item.value].checkConnection()
   void reload()
 }
@@ -133,7 +142,7 @@ const inheritedModel = computed(() => props.inherit ? props.defaultModel : catal
 const inheritedReasoning = computed(() => props.inherit ? props.defaultReasoning : catalog.value.nativeDefaults?.reasoning || props.defaultReasoning)
 const inheritedSpeedValue = computed(() => props.inherit ? props.defaultSpeed : catalog.value.nativeDefaults?.speed || props.defaultSpeed)
 const inheriting = computed(() => props.inherit || !!catalog.value.nativeDefaults)
-const effectiveModel = computed(() => model.value || inheritedModel.value || catalog.value.models.find(item => item.isDefault)?.model || '')
+const effectiveModel = computed(() => model.value || inheritedModel.value || (provider.value === 'acp' ? '' : catalog.value.models.find(item => item.isDefault)?.model) || '')
 // A model offered by several providers is one entry. Its own id runs on the first available
 // route; a route's id pins that provider.
 const routeOf = (item: CodingAgentModel, value: string) => item.routes?.find(route => route.model === value)
@@ -164,7 +173,7 @@ const fallback = computed(() => {
   const item = findCatalogModel(catalog.value.models, provider.value, value)
   return item?.displayName || item?.model || inheritedModel.value
 })
-const modelLabel = computed(() => [selected.value?.displayName || selected.value?.model || effectiveModel.value || 'Default model', route.value?.providerName].filter(Boolean).join(' · '))
+const modelLabel = computed(() => [selected.value?.displayName || selected.value?.model || effectiveModel.value || (provider.value === 'acp' ? 'Choose an instance and model' : 'Default model'), route.value?.providerName].filter(Boolean).join(' · '))
 const followsReasoningDefault = computed(() => inheriting.value && (!model.value || (props.variant === 'field' && props.defaultSource === 'agent' && !!inheritedReasoning.value)))
 const defaultEffort = computed(() => (followsReasoningDefault.value ? inheritedReasoning.value || selected.value?.defaultReasoningEffort : selected.value?.defaultReasoningEffort) || '')
 const effectiveEffort = computed(() => reasoning.value || defaultEffort.value)
@@ -214,6 +223,8 @@ const visible = computed(() => {
   const merged = mergedDefaultAlias.value
   const redundant = redundantClaudeDefault.value
   const list = catalog.value.models.filter((item) => {
+    if (provider.value === 'acp' && props.variant === 'pill' && !sameAcpInstance(inheritedModel.value, item.model))
+      return false
     if (item === merged)
       return false
     if (item === redundant?.entry && explicitMatch.value !== item)
@@ -238,7 +249,7 @@ function matches(item: CodingAgentModel, label: string, alias?: CodingAgentModel
 
 // Even a saved agent needs a fresh availability check for cross-agent search.
 const searchCandidates = computed(() => query.value.trim()
-  ? providers.filter(agent => agent.value !== provider.value)
+  ? providers.value.filter(agent => agent.value !== provider.value)
   : [])
 const searchAgents = computed(() => searchCandidates.value.filter(({ value }) => {
   const { connection, catalog } = modelCatalogs[value]
@@ -462,7 +473,7 @@ async function selectResult(value: Provider, item: CodingAgentModel) {
 }
 
 watch([provider, () => catalog.value.models, () => inheritedModel.value, () => catalog.value.loaded, disconnected], () => {
-  if (!disconnected.value && catalog.value.loaded && current.value.requiresModel && !model.value && !inheriting.value) {
+  if (provider.value !== 'acp' && !disconnected.value && catalog.value.loaded && current.value.requiresModel && !model.value && !inheriting.value) {
     model.value = catalog.value.models.find(item => item.isDefault && !item.hidden)?.model
       || catalog.value.models.find(item => !item.hidden)?.model || ''
   }
@@ -780,6 +791,10 @@ onBeforeUnmount(() => removeEventListener('resize', place))
           </div>
         </section>
         <section v-if="!disconnected || searching || query" class="contents" aria-label="Model">
+          <p v-if="provider === 'acp'" class="text-2xs text-muted">
+            {{ variant === 'field' ? 'Choose an instance and model. ACP requires a Linux x86-64 Firecracker VM with YOLO access.' : 'Only models from this instance are available. Choose another instance in agent settings for new conversations.' }}
+            Follow-ups wait in the queue. These engines do not support Plan, side questions or compaction in Cairn.
+          </p>
           <div v-if="!disconnected && (provider === 'opencode' || provider === 'antigravity')" class="flex min-w-0 items-center gap-1 text-2xs">
             <p class="font-semibold text-ink">
               {{ modelSource.title }}
@@ -866,14 +881,17 @@ onBeforeUnmount(() => removeEventListener('resize', place))
           <p v-if="!disconnected && catalog.loading && !catalog.models.length" class="flex items-center gap-2 py-2 text-2xs text-muted" role="status">
             <Icon :name="LoaderCircle" :size="14" class="animate-spin" />Loading models…
           </p>
-          <label v-if="!disconnected && !catalog.models.length" class="text-2xs text-muted">Model name<input
+          <p v-if="provider === 'acp' && !disconnected && !catalog.loading && !visible.length" class="text-xs text-warning" role="status">
+            No compatible model is available. Check the instance in Connections.
+          </p>
+          <label v-else-if="provider !== 'acp' && !disconnected && !catalog.models.length" class="text-2xs text-muted">Model name<input
             :value="model"
             maxlength="100"
             placeholder="Use the provider default"
             class="mt-1"
             @input="(event) => { const value = (event.target as HTMLInputElement).value.trim(); chooseModel({ value, chosen: value === model }) }"
           ></label>
-          <div v-if="!disconnected && chosenOption" class="model-settings flex flex-col gap-2 border-t border-line px-1 pt-3">
+          <div v-if="provider !== 'acp' && !disconnected && chosenOption" class="model-settings flex flex-col gap-2 border-t border-line px-1 pt-3">
             <span v-if="query" class="text-xs font-semibold">{{ chosenOption.label }}</span>
             <template v-if="variant === 'field' && chosenOption.isDefaultChoice && chosenOption.pinValue && allowsDefaultModel">
               <label class="flex cursor-pointer items-center justify-between gap-3 text-2xs">

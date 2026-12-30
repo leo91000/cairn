@@ -27,7 +27,7 @@ const runStatuses = [
   'succeeded',
   'idle',
 ] as const
-const providers = ['codex', 'claude', 'opencode', 'other'] as const
+const providers = ['codex', 'claude', 'opencode', 'acp', 'other'] as const
 
 export type ResumeDiagnosticStage = typeof stages[number]
 export type ResumeDiagnosticRunStatus = typeof runStatuses[number]

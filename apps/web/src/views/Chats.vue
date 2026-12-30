@@ -970,7 +970,7 @@ const targetReady = computed(() => {
 const canSend = computed(() => !detail.value?.isComparison && targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
   && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
-const steerBlocked = computed(() => planning.value && !detail.value?.execution?.chatExecution?.plan)
+const steerBlocked = computed(() => currentProvider.value === 'acp' || (planning.value && !detail.value?.execution?.chatExecution?.plan))
 // The running turn keeps its coding agent, model, reasoning and speed: a message changing them
 // waits for the next turn, as the server requires.
 const changesRunningAgent = computed(() => {
@@ -1086,8 +1086,10 @@ const projects = computed(() => [{
 const draftScope = captureWorkspaceDraftScope(state.accountId, state.installationId, state.installationSlug)
 const createdChat = shallowRef<Chat>()
 const comparing = ref(false)
+// An ACP profile is tied to one instance, including when a draft retains another provider.
 const offersComparison = computed(() => !chatId.value && !createdChat.value && targetReady.value
   && selectedAgent.value?.access.delegation && selectedAgent.value.access.sandbox !== 'read-only' && panelProject.value
+  && selectedAgent.value.provider !== 'acp' && chosenProvider.value !== 'acp'
   && worksIn(selectedAgent.value, panelProject.value.id))
 const canCompare = computed(() => offersComparison.value && canSend.value && !planning.value
   && !attachments.value.length && !goalCommand(draft.value))
@@ -1280,6 +1282,13 @@ watch(agentId, (next, before) => {
   const codingAgent = (id: string) => state.agents.find(agent => agent.id === id)?.provider
   // Its agent may have been edited or deleted since the choice.
   const previous = catalogProvider.value || codingAgent(before)
+  // An explicit choice from another agent cannot override an ACP instance, even within ACP.
+  if (!route.params.id && (previous === 'acp' || codingAgent(next) === 'acp')) {
+    switchedCodingAgent('')
+    forgetCatalog()
+    return
+  }
+
   if (route.params.id || askedProvider.value || codingAgent(next) === previous)
     return
 
@@ -3083,6 +3092,7 @@ function key(event: KeyboardEvent) {
                   :models="codexModels"
                   :paused="!!detail?.paused"
                   :working="active"
+                  :queue-only="currentProvider === 'acp'"
                   :busy="busy"
                   @steer="update($event, 'steer')"
                   @edit="edit"

@@ -36,7 +36,7 @@ const REPLY_CHARS: usize = 20_000;
 pub const INSTRUCTIONS: &str = "This agent may delegate: cairn_workspace.delegate_task hands a \
     self-contained task to a new Cairn conversation. By default it uses this conversation's \
     current coding agent and model; omit provider, model and reasoning to keep them, or choose \
-    another coding agent (codex, claude, opencode, antigravity), model or allowed agent when \
+    another coding agent (codex, claude, opencode, antigravity, acp), model or allowed agent when \
     needed. It starts in its own workspace and does not see this conversation, so state the \
     goal, the project, the branch or commit to start from and what to report. Discover models \
     with cairn_workspace.task_models before choosing a different one. \
@@ -130,7 +130,7 @@ pub fn tools() -> Vec<Value> {
 pub async fn models(s: &Service, bearer: &str, input: &Value) -> Result<Value> {
     if !jsonschema::is_valid(&models_input(), input) {
         return Err(Error::bad(
-            "Choose a coding agent: codex, claude, opencode or antigravity.",
+            "Choose a coding agent: codex, claude, opencode, antigravity or acp.",
         ));
     }
     let authority = requester_authority(s, bearer).await?;
@@ -519,6 +519,15 @@ pub async fn delegate(s: &Service, bearer: &str, input: &Value) -> Result<Value>
         .await?;
     if let Some(existing) = existing {
         return Ok(serde_json::to_value(existing)?);
+    }
+    if Provider::of_agent(&engine)? == Provider::Acp {
+        let catalog = Provider::Acp.adapter().model_catalog(s).await?;
+        if !catalog["models"]
+            .as_array()
+            .is_some_and(|models| models.iter().any(|m| m["model"] == engine["model"]))
+        {
+            return Err(crate::coding_agent::catalog::invalid_selection());
+        }
     }
     if Provider::of_agent(&engine)? == Provider::Opencode {
         let catalog = s.opencode.models(s).await?;

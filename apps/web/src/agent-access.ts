@@ -589,6 +589,8 @@ function sameFallback(left: AgentDraft, right: AgentDraft) {
  * the first one's limits. Antigravity only runs with YOLO access.
  */
 export function fallbackCandidates(draft: AgentDraft) {
+  if (draft.provider === 'acp')
+    return []
   return (Object.keys(providers) as AgentDraft['provider'][])
     .filter(provider => provider !== draft.provider && !providers[provider].requiresModel
       && (provider !== 'antigravity' || draft.access.sandbox === 'yolo'))
@@ -597,6 +599,8 @@ export function fallbackCandidates(draft: AgentDraft) {
 /** Why the chosen fallback could never take over from the first model. */
 export function fallbackProblem(draft: AgentDraft) {
   const fallback = fallbackOf(draft)
+  if (fallback && (draft.provider === 'acp' || fallback.provider === 'acp'))
+    return 'ACP runs stay on one instance. Turn off the fallback model before saving.'
   if (fallback?.provider !== draft.provider)
     return ''
   if (!draft.model || !fallback.model)
@@ -902,6 +906,7 @@ export function accessSummary(agent: Agent, context: Pick<Context, 'packages' | 
 export function errorSection(message: string): SectionId | undefined {
   const text = message.toLowerCase()
   const rules: [SectionId, RegExp][] = [
+    ['model', /\bacp\b/],
     // "Grant one GitHub instance per agent: its runs use that instance's credentials."
     ['plugins', /plugin|1password|delegation|instance|credential/],
     ['nodes', /node|exclusive|reserv/],

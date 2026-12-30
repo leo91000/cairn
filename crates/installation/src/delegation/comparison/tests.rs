@@ -116,6 +116,34 @@ async fn finish(s: &Service, chat: &str, status: RunStatus, reply: &str) {
 }
 
 #[tokio::test]
+async fn comparison_rejects_acp_profiles_and_candidates_before_launch() {
+    let f = Fixture::new("local").await;
+    let input = request(&f).await;
+    let mut incompatible = input.clone();
+    incompatible["candidates"][1]["provider"] = "acp".into();
+    let failure = call(&f.s, "start_model_comparison", incompatible)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.status, 400);
+
+    let mut profile = f.agent.clone();
+    profile["provider"] = "acp".into();
+    let engine_choices =
+        serde_json::from_value::<Vec<ComparisonCandidate>>(input["candidates"].clone()).unwrap();
+    f.s.store
+        .read(move |db| {
+            assert_eq!(
+                validate(db, &profile, &engine_choices).unwrap_err().status,
+                400
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert!(f.s.chat_list().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn comparison_rejects_sensitive_tasks_and_checks_before_creating_conversations() {
     let f = Fixture::new("local").await;
     let input = request(&f).await;

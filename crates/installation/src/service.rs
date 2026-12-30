@@ -982,6 +982,13 @@ fn check_fallback(
     let Some(provider) = fallback.provider else {
         return Ok(());
     };
+    if provider == cairn_contracts::AgentProvider::Acp
+        || settings.provider == cairn_contracts::AgentProvider::Acp
+    {
+        return Err(Error::bad(
+            "ACP instances cannot participate in automatic fallback.",
+        ));
+    }
     crate::models::validate_speed(&fallback.speed)?;
     if provider != cairn_contracts::AgentProvider::Codex && !fallback.speed.is_empty() {
         return Err(Error::bad(

@@ -14,7 +14,7 @@ use rusqlite::{OptionalExtension, params};
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE coding_agent_accounts(
  id TEXT PRIMARY KEY NOT NULL,
- provider TEXT NOT NULL CHECK(provider IN ('codex','claude','opencode','antigravity')),
+ provider TEXT NOT NULL CHECK(provider IN ('codex','claude','opencode','antigravity','acp')),
  name TEXT NOT NULL CHECK(length(trim(name)) BETWEEN 1 AND 100),
  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
  email TEXT, plan TEXT, identity TEXT,
@@ -65,7 +65,7 @@ CREATE TABLE account_exhaustion(
 CREATE TABLE account_leases(
  chat_id TEXT PRIMARY KEY NOT NULL,
  account_id TEXT NOT NULL REFERENCES coding_agent_accounts(id) ON DELETE RESTRICT,
- provider TEXT NOT NULL CHECK(provider IN ('codex','claude','opencode','antigravity')),
+ provider TEXT NOT NULL CHECK(provider IN ('codex','claude','opencode','antigravity','acp')),
  model TEXT NOT NULL, home TEXT NOT NULL
 );
 CREATE INDEX account_leases_account ON account_leases(account_id,chat_id);
@@ -230,6 +230,16 @@ impl Db<'_> {
     }
 
     pub fn save_coding_account(&self, a: &Account) -> Result<()> {
+        // The instance name identifies the account in both ACP model pickers.
+        // Apply the same rule to creation and rename inside the writer transaction.
+        if a.provider == Provider::Acp
+            && self.0.prepare_cached(
+                "SELECT 1 FROM coding_agent_accounts WHERE provider='acp' AND name=? COLLATE NOCASE AND id<>?",
+            )?.exists(params![a.name, a.id])?
+        {
+            return Err(crate::error::Error::conflict("Choose a distinct name for each ACP instance."));
+        }
+
         // A managed turn can record exhaustion while a refresh
         // holds an account snapshot across provider I/O. The refresh still
         // saves current usage, but can only replace the exhaustion it observed.

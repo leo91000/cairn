@@ -14,6 +14,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Call
@@ -292,7 +294,7 @@ class CairnApi(
         ) {
             val client =
                 when {
-                    method != "POST" || !longRequest(path) -> http
+                    method != "POST" || !longRequest(path, body) -> http
                     comparisonPreparation(path) -> comparisons
                     else -> imports
                 }
@@ -451,10 +453,16 @@ private fun comparisonPreparation(path: String): Boolean =
         else -> false
     }
 
-/** Imports, staged uploads, Git preparation and rule trials can exceed the normal timeout. */
-internal fun longRequest(path: String): Boolean {
+/**
+ * Imports, skill batches and staged uploads may transfer several megabytes. Git preparation for
+ * comparisons and rule trials can exceed the normal timeout. ACP setup and key replacement can
+ * also wait for a distribution download before a connection is confirmed.
+ */
+internal fun longRequest(path: String, body: JsonElement? = null): Boolean {
     val route = path.substringBefore('?')
     return comparisonPreparation(route) ||
+        (route == "/accounts" && (body as? JsonObject)?.get("provider") == JsonPrimitive(ACP)) ||
+        (route.startsWith("/accounts/") && route.endsWith("/api-key")) ||
         route == "/projects/import" ||
         route == "/hook-rules/try" ||
         route == "/skills/uploads" ||

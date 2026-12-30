@@ -13,6 +13,14 @@ import org.junit.Test
 
 class CairnApiTest {
     @Test
+    fun acpConnectionsAllowTimeForPreparation() {
+        assertTrue(longRequest("/accounts", body("provider" to ACP)))
+        assertTrue(longRequest("/accounts/fixture/api-key"))
+        assertFalse(longRequest("/accounts", body("provider" to "codex")))
+        assertFalse(longRequest("/accounts/fixture"))
+    }
+
+    @Test
     fun `transport failures are marked while local download errors remain actionable`() = runTest {
         val server = MockWebServer()
         server.start()

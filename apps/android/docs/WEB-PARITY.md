@@ -3,7 +3,9 @@
 ## Comparing models (2026-12-29)
 
 Both clients start two delegated tasks from one text draft, one Git project and
-an agent allowed to delegate. They preview the same revision, model settings,
+an agent allowed to delegate. Both clients exclude ACP agents and candidates
+because ACP conversations stay on their assigned instance.
+They preview the same revision, model settings,
 test plan, per-task time limit and concurrency limit. Android uses its native model picker in a
 bottom sheet and stacks the candidate reports below a shared test summary.
 Web starts with two slots and copies candidate A into B for editing.
@@ -30,6 +32,23 @@ Both clients keep hidden passages masked in both trials, even when the user has
 reviewed them for inclusion in an ordinary message. Common test inputs use
 the same protection as other secondary inputs. Canceling the preview leaves
 the ordinary draft and its review intact.
+
+## ACP instances (2026-12-29)
+
+On both platforms, owners can search Connections for the installation's approved ACP profiles.
+The owner names an instance, reviews its distribution and compatibility, then
+prepares it with a dedicated API key. Replacing a key preserves the profile.
+Android uses a scrollable sheet with radio buttons. A change of profile clears
+the key. The search stays local to the loaded list. Both apps show Kiro and
+other qualification-only profiles as unavailable and disable key submission.
+
+Both editors require an explicit instance and model, Firecracker on Linux
+x86-64 and YOLO access. They show matching machines within the agent’s grants.
+Each conversation can select another model within that instance. Messages sent
+during a reply wait in the queue. Neither app offers engine switching, steering,
+Plan, side questions, compaction, native settings or fallback for ACP.
+Existing connection, agent and conversation analytics use the provider code
+`acp` and omit profile names, models, instance IDs and credentials.
 
 ## Private browser requests and draft protection (2026-12-29)
 

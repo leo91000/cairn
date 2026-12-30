@@ -336,6 +336,11 @@ test.describe('Model comparison', () => {
     await page.route('**/api/**', async (route) => {
       const request = route.request()
       const path = new URL(request.url()).pathname
+      if (path.includes('/acp/')) {
+        const acpModels = models.map(model => ({ ...model, model: `first/${model.model}` }))
+        return route.fulfill({ json: { connected: true, checkedAt: Date.now(), models: acpModels } })
+      }
+
       if (path.endsWith('/models') || path.endsWith('/model-availability'))
         return route.fulfill({ json: { connected: path.includes('/codex/'), checkedAt: Date.now(), models } })
       if (path.endsWith('/stream')) {
@@ -456,6 +461,14 @@ test.describe('Model comparison', () => {
     }
   }
 
+  test('an ACP profile cannot launch a model comparison', async ({ page }) => {
+    const { task } = await simulate(page)
+    await page.goto(`${comparisonUrl()}?acp#/chats?project=project`)
+    await page.getByRole('textbox', { name: 'Message', exact: true }).fill(task)
+    await expect(page.getByRole('button', { name: /Agent, model, reasoning and speed: ACP/ })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Compare models' })).toHaveCount(0)
+  })
+
   test('comparisons keep reviewed task values hidden and redact common tests on input and paste', async ({ page }) => {
     const { task, results } = await simulate(page)
     const fixture = 'sk-proj-0123456789abcdefghij'
@@ -526,6 +539,8 @@ test.describe('Model comparison', () => {
     await page.setViewportSize({ width: 1280, height: 900 })
     await dialog.getByRole('group', { name: 'Candidate B' }).getByRole('button').click()
     const picker = page.getByRole('dialog', { name: 'Agent & model' })
+    await expect(picker.getByRole('radio', { name: 'Codex' })).toBeVisible()
+    await expect(picker.getByRole('radio', { name: 'ACP' })).toHaveCount(0)
     await picker.getByText('Deep thinker', { exact: true }).click()
     await picker.getByRole('button', { name: 'Close', exact: true }).click()
     await dialog.getByLabel('Common tests').fill(commands.join('\n'))

@@ -7,6 +7,7 @@ use crate::platform::libc;
 use crate::{
     accounts::broker,
     chat_inbox::MessageKind,
+    coding_agent::generic_runtime,
     config::Config,
     error::{Error, Result},
     skills::{atomic_write, private_dir},
@@ -54,6 +55,8 @@ const RESUME_SAVED_ACP: &str = "Continue from the saved Antigravity conversation
 #[serde(rename_all = "camelCase")]
 struct Receipt {
     message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance: Option<String>,
     /// Cairn messages sent to the native session, in order.
     submissions: Vec<String>,
     delivered: HashSet<String>,
@@ -116,6 +119,7 @@ impl Receipt {
         Some(Self {
             message_id: id.into(),
             previously_delivered,
+            instance: value.instance,
             previous_turn_headless: !value.acp && !value.submissions.is_empty(),
             ..Self::default()
         })
@@ -889,7 +893,8 @@ struct Turn<'a> {
     nonce: String,
     conversation: String,
     last_answer: Option<String>,
-    sides: Sides,
+    sides: Option<Sides>,
+    catalog_secrets: Option<&'a [String]>,
     /// This launch uses a Google account's access token, renewed by relaunching.
     google: bool,
     group: Group,
@@ -955,7 +960,12 @@ fn expired_token(error: Option<&Value>, message: &str) -> bool {
 
 impl Turn<'_> {
     async fn initialize(&mut self, event: &Value) -> Result<()> {
-        let id = conversation_id(text(event, "conversation_id"))?;
+        let id = text(event, "conversation_id");
+        let id = if self.catalog_secrets.is_some() {
+            generic_runtime::session_id(id)?
+        } else {
+            conversation_id(id)?
+        };
         if !self.conversation.is_empty() && self.conversation != id {
             return Err(unavailable_session());
         }
@@ -966,7 +976,10 @@ impl Turn<'_> {
         )
         .await?;
         emit(&self.events, json!({ "type": "turn.started" })).await?;
-        emit(&self.events, json!({ "type": "chat.side.available" })).await
+        if self.sides.is_some() {
+            emit(&self.events, json!({ "type": "chat.side.available" })).await?;
+        }
+        Ok(())
     }
 
     async fn deliver(&mut self, id: &str) -> Result<()> {
@@ -1096,6 +1109,11 @@ impl Turn<'_> {
     }
 
     async fn poll_inbox(&mut self, errors: &mut mpsc::Receiver<ProviderDiagnostic>) -> Result<()> {
+        // Generic ACP v1 has no per-prompt ID on updates. Give every queued
+        // message its own process so late updates cannot cross the turn boundary.
+        if self.catalog_secrets.is_some() {
+            return Ok(());
+        }
         let directory = Path::new(text(self.plan, "inputDirectory"));
         let messages = tokio::select! {
             result = crate::chat_inbox::poll(directory) => result?,
@@ -1117,10 +1135,12 @@ impl Turn<'_> {
                 continue;
             }
             let kind = MessageKind::of(&message);
-            match kind {
-                MessageKind::SideWithdrawal(question) => self.sides.withdraw(question),
-                MessageKind::SideQuestion(side) => self.sides.ask(side, &self.conversation),
-                MessageKind::QuestionWithdrawal | MessageKind::Input => {}
+            if let Some(sides) = &mut self.sides {
+                match kind {
+                    MessageKind::SideWithdrawal(question) => sides.withdraw(question),
+                    MessageKind::SideQuestion(side) => sides.ask(side, &self.conversation),
+                    MessageKind::QuestionWithdrawal | MessageKind::Input => {}
+                }
             }
             if !matches!(kind, MessageKind::Input) {
                 self.submitted.insert(id.into());
@@ -1141,7 +1161,12 @@ impl Turn<'_> {
     }
 
     fn item_id(&self, index: i64) -> String {
-        format!("agy-{}-{index}", self.nonce)
+        let engine = if self.catalog_secrets.is_some() {
+            "acp"
+        } else {
+            "agy"
+        };
+        format!("{engine}-{}-{index}", self.nonce)
     }
 
     async fn finish_interrupted_acp_prompt(&mut self, stopped: bool) -> Result<()> {
@@ -1161,6 +1186,7 @@ impl Turn<'_> {
                 "step_index": index,
                 "state": "DONE",
                 "text_delta": answer,
+                "interrupted": true,
             }))
             .await?;
         }
@@ -1226,6 +1252,10 @@ impl Turn<'_> {
             return Ok(());
         }
         let entry = self.items.entry(index).or_default();
+        if self.catalog_secrets.is_some() && step["replace_answer"] == true {
+            entry.content.clear();
+            self.acp_snapshot_at = None;
+        }
         let delta = text(step, "text_delta");
         if entry.content.len() + delta.len() > ANSWER_LIMIT {
             return Err(Error::bad_gateway(
@@ -1272,6 +1302,14 @@ impl Turn<'_> {
         let content = &self.items[&index].content;
         let content = if acp_answer && done {
             content.trim_end()
+        } else {
+            content
+        };
+        let redacted;
+        let content = if let Some(secrets) = self.catalog_secrets {
+            let incomplete = acp_preview || step["interrupted"] == true;
+            redacted = generic_runtime::redact(content, secrets, incomplete);
+            &redacted
         } else {
             content
         };
@@ -1372,6 +1410,9 @@ impl Turn<'_> {
         correlated: bool,
         refusal: Refusal<'_>,
     ) -> Result<T> {
+        if self.catalog_secrets.is_some() {
+            return generic_runtime::interrupted(&self.events, None).await;
+        }
         let confirmed = matches!(refusal, Refusal::BeforeResponse(_));
         let native_stop = matches!(refusal, Refusal::NativeStop(_));
         let outcome_known = correlated && !matches!(refusal, Refusal::Unknown);
@@ -1508,7 +1549,11 @@ impl Turn<'_> {
         if !self.unanswered.is_empty() {
             return Ok(None);
         }
-        self.receipt.answer = text(result, "response").trim_end().to_owned();
+        let answer = text(result, "response").trim_end();
+        self.receipt.answer = match self.catalog_secrets {
+            Some(secrets) => generic_runtime::redact(answer, secrets, false),
+            None => answer.to_owned(),
+        };
         self.receipt.answer_item_id.clone_from(&self.last_answer);
         self.receipt.save(&self.receipt_path).await?;
 
@@ -1554,7 +1599,9 @@ impl Turn<'_> {
     }
 
     async fn complete(&mut self) -> Result<()> {
-        self.sides.expire().await?;
+        if let Some(sides) = &mut self.sides {
+            sides.expire().await?;
+        }
         self.receipt.compact_session = match &self.transport {
             Transport::Acp(session) if session.compact_available => Some(session.id.clone()),
             _ => None,
@@ -1578,6 +1625,19 @@ pub async fn run(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    run_with_catalog(config, plan, events, cancel, None).await
+}
+
+/// Share the ACP receipt, turn stream and controller cancellation contract.
+/// A catalog launch supplies a distinct private HOME and never uses agy,
+/// its credentials, retry authorizations, diagnostics or side channels.
+pub(in crate::coding_agent) async fn run_with_catalog(
+    config: &Config,
+    plan: Value,
+    events: mpsc::Sender<Value>,
+    cancel: CancellationToken,
+    catalog_home: Option<&Path>,
+) -> Result<()> {
     let retry = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default() > 0;
     let retry_authorized = retry && plan["antigravityRetryAuthorized"] == true;
     // The manager can restore an initial input with no earlier submission.
@@ -1597,6 +1657,7 @@ pub async fn run(
             cancel.clone(),
             retry_authorized,
             &mut stop,
+            catalog_home,
         );
         tokio::pin!(execution);
         tokio::select! {
@@ -1761,6 +1822,7 @@ async fn execute(
     cancel: CancellationToken,
     retry_authorized: bool,
     stop: &mut StopEvidence,
+    catalog_home: Option<&Path>,
 ) -> Result<()> {
     if plan["sandbox"] != "yolo" && plan["planning"] != true {
         return Err(Error::bad(
@@ -1771,10 +1833,34 @@ async fn execute(
         return compact(config, &plan, &events, &cancel, stop).await;
     }
     let initial = text(&plan["execution"], "messageId");
-    let receipt_path = Path::new(text(&plan, "output")).with_extension("antigravity-receipt.json");
+    let catalog = catalog_home.is_some();
+    let extension = if catalog {
+        "acp-receipt.json"
+    } else {
+        "antigravity-receipt.json"
+    };
+    let receipt_path = Path::new(text(&plan, "output")).with_extension(extension);
     let paid_retry_attempt = plan["antigravityRetryAttempt"].as_u64().unwrap_or_default();
     let recovering = plan["execution"]["recovery"] == true || paid_retry_attempt > 0;
     let mut saved = Receipt::read(&receipt_path, initial).await;
+    // A previous instance's record cannot authorize resuming a session or
+    // publishing its completed response under a different account.
+    let instance = catalog.then(|| {
+        text(&plan, "model")
+            .split('/')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    });
+    if catalog
+        && saved
+            .as_ref()
+            .is_some_and(|receipt| receipt.instance != instance)
+    {
+        return Err(Error::conflict(
+            "This ACP session belongs to another instance.",
+        ));
+    }
     let prepared_input = saved.as_ref().is_some_and(|receipt| {
         receipt.submissions.is_empty()
             && receipt
@@ -1837,11 +1923,14 @@ async fn execute(
         && native_restrictions(&plan)
         && headless_receipt
         && saved.as_ref().is_some_and(|receipt| !receipt.acp);
+    if unproven_recovery && catalog {
+        return generic_runtime::interrupted(&events, None).await;
+    }
     if unproven_recovery && (prepared_input || (headless_receipt && !restricted_headless)) {
         // Local hints can choose the payload and transport of an authorized
         // Resume. They cannot establish that an automatic resend is safe.
         if text(&plan, "sessionId").is_empty() {
-            return report_unconfirmed_acp(&events, false).await;
+            return report_unconfirmed_acp(&events, false, catalog).await;
         }
         return failure::report(
             &events,
@@ -1872,7 +1961,7 @@ async fn execute(
         // Stop can requeue a message that agy accepted before it streamed an
         // acknowledgement. The saved conversation cannot settle that delivery.
         receipt.replay_deliveries(&events).await?;
-        return report_unconfirmed_acp(&events, false).await;
+        return report_unconfirmed_acp(&events, false, catalog).await;
     }
     let continue_saved_session = manual_resume
         && !input_never_started
@@ -1901,7 +1990,7 @@ async fn execute(
             )
             .await;
         }
-        return report_unconfirmed_acp(&events, false).await;
+        return report_unconfirmed_acp(&events, false, catalog).await;
     }
     let mut replayable = retry_authorized
         || input_never_started
@@ -1917,9 +2006,11 @@ async fn execute(
     };
     let mut receipt = saved.unwrap_or_else(|| Receipt {
         message_id: initial.into(),
+        instance,
         ..Receipt::default()
     });
     let mut conversation = match plan["sessionId"].as_str().filter(|id| !id.is_empty()) {
+        Some(id) if catalog => generic_runtime::session_id(id)?.to_owned(),
         Some(id) => match conversation_id(id) {
             Ok(id) => id.to_owned(),
             Err(_) if retry_authorized || manual_resume => return Err(unavailable_session()),
@@ -1961,7 +2052,11 @@ async fn execute(
         if cancel.is_cancelled() {
             return Err(crate::coding_agent::stopped(502, STOPPED));
         }
-        let (state, credentials) = credentials(config).await?;
+        let (state, credentials) = if let Some(home) = catalog_home {
+            (home.to_owned(), Value::Null)
+        } else {
+            credentials(config).await?
+        };
         // A plan turn runs in a fresh native HOME with only its conversation.
         let home = if mode == Mode::Plan {
             let bounded = state.join(PLAN_HOME);
@@ -1971,19 +2066,32 @@ async fn execute(
             state.clone()
         };
         // Credential files never stay on an execution node's disk after this launch.
-        let _files = CredentialFiles(home.clone());
-        super::prepare_native_home(config, &home, Some(&credentials)).await?;
+        let _files = (!catalog).then(|| CredentialFiles(home.clone()));
         let launching_at = Instant::now();
-        let (mut child, launched) = launch(
-            config,
-            &home,
-            &plan,
-            &credentials,
-            mode,
-            &conversation,
-            continue_headless,
-        )
-        .await?;
+        let (mut child, launched, started) = if catalog {
+            let (child, started) = generic_runtime::launch(config, &home, &plan).await?;
+            (
+                child,
+                Launched {
+                    acp: true,
+                    settles_subagents: false,
+                },
+                Some(started),
+            )
+        } else {
+            super::prepare_native_home(config, &home, Some(&credentials)).await?;
+            let (child, launched) = launch(
+                config,
+                &home,
+                &plan,
+                &credentials,
+                mode,
+                &conversation,
+                continue_headless,
+            )
+            .await?;
+            (child, launched, None)
+        };
         let use_acp = launched.acp;
         let mut group = Group::of(&child);
         if unproven_recovery && (use_acp || ambiguous_receipt) {
@@ -1991,18 +2099,30 @@ async fn execute(
             // interrupted input never reached Antigravity.
             group.stop();
             let _ = child.wait().await;
-            return report_unconfirmed_acp(&events, false).await;
+            return report_unconfirmed_acp(&events, false, catalog).await;
         }
         if renewal == 0 && (use_acp || receipt.acp || ambiguous_receipt) && continue_saved_session {
             if !receipt.delivered.contains(initial) {
                 group.stop();
                 let _ = child.wait().await;
-                return report_unconfirmed_acp(&events, false).await;
+                return report_unconfirmed_acp(&events, false, catalog).await;
             }
-            message = RESUME_SAVED_ACP.into();
+            message = if catalog {
+                "Continue from the saved ACP session. Preserve completed work and verify external effects before repeating an action. If the preceding request is missing, ask the user what to continue.".into()
+            } else {
+                RESUME_SAVED_ACP.into()
+            };
             attachments = json!([]);
         }
-        let stderr = child.stderr.take().unwrap();
+        if catalog {
+            // Standard ACP v1 has no system prompt field. Include the current
+            // Cairn instructions on every execution, including a resumed one.
+            message = format!(
+                "{}\n\nUser message:\n{message}",
+                text(&plan, "instructions")
+            );
+        }
+        let stderr = child.stderr.take();
         // AGY_ERROR reports a terminal failure. Read in submission order so a
         // queued message's failure cannot overwrite the preceding result.
         let (error_tx, mut error_rx) = mpsc::channel::<ProviderDiagnostic>(8);
@@ -2010,24 +2130,34 @@ async fn execute(
         let (reported_disk_failure, disk_failure) = watch::channel(None);
         let native = plan["backend"] == "native";
         let disk_failure = native.then_some(disk_failure);
-        let mut drain = tokio::spawn(drain_provider_stderr(
-            stderr,
-            use_acp.then(|| worker_stderr.clone()),
-            error_tx,
-            native.then_some(reported_disk_failure),
-        ));
+        let stderr_capture = use_acp.then(|| worker_stderr.clone());
+        let mut drain = tokio::spawn(async move {
+            if let Some(stderr) = stderr {
+                drain_provider_stderr(
+                    stderr,
+                    stderr_capture,
+                    error_tx,
+                    native.then_some(reported_disk_failure),
+                )
+                .await;
+            }
+        });
         // Keep partial lines even as the execution polls its inbox and timers.
         let (line_tx, mut lines) = mpsc::channel::<Result<String>>(64);
         let (transport, reader) = if use_acp {
-            let opened = acp::Session::open(
-                &mut child,
-                &plan,
-                &credentials,
-                mode,
-                &conversation,
-                worker_stderr,
-            )
-            .await;
+            let opened = if let Some(started) = &started {
+                acp::Session::open_catalog(&mut child, &plan, started, &conversation).await
+            } else {
+                acp::Session::open(
+                    &mut child,
+                    &plan,
+                    &credentials,
+                    mode,
+                    &conversation,
+                    worker_stderr,
+                )
+                .await
+            };
             let session = match opened {
                 Ok(mut session) => {
                     session.settles_subagents = launched.settles_subagents;
@@ -2103,7 +2233,8 @@ async fn execute(
             nonce: crate::config::id()[..8].to_owned(),
             conversation: conversation.clone(),
             last_answer: None,
-            sides: Sides::new(config, &state, &plan, events.clone()),
+            sides: (!catalog).then(|| Sides::new(config, &state, &plan, events.clone())),
+            catalog_secrets: started.as_ref().map(|settings| settings.secrets.as_slice()),
             google: credentials["kind"] == super::GOOGLE,
             group,
         };
@@ -2156,6 +2287,13 @@ async fn execute(
         }
         let outcome = if cancel.is_cancelled() {
             outcome
+        } else if catalog && turn.submission_started {
+            match outcome {
+                Err(error) if error.code.as_deref() != Some("acp_unconfirmed") => {
+                    generic_runtime::interrupted(&events, Some(&error)).await
+                }
+                outcome => outcome,
+            }
         } else {
             settle_uncertain_submission(
                 outcome,
@@ -2165,7 +2303,9 @@ async fn execute(
             )
             .await
         };
-        turn.sides.stop();
+        if let Some(sides) = &mut turn.sides {
+            sides.stop();
+        }
         receipt = std::mem::take(&mut turn.receipt);
         replayable = turn.replayable;
         conversation = std::mem::take(&mut turn.conversation);
@@ -2241,12 +2381,19 @@ async fn settle_uncertain_submission<T>(
         return report_uncertain_retry(events, disk).await;
     }
     if acp_submitted {
-        return report_unconfirmed_acp(events, disk).await;
+        return report_unconfirmed_acp(events, disk, false).await;
     }
     outcome
 }
 
-async fn report_unconfirmed_acp<T>(events: &mpsc::Sender<Value>, disk: bool) -> Result<T> {
+async fn report_unconfirmed_acp<T>(
+    events: &mpsc::Sender<Value>,
+    disk: bool,
+    catalog: bool,
+) -> Result<T> {
+    if catalog {
+        return generic_runtime::interrupted(events, None).await;
+    }
     report_unconfirmed_input(
         events,
         "antigravity_acp_unconfirmed",
@@ -2561,7 +2708,9 @@ async fn drive_acp(
             _ = timer.tick() => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
-                turn.sides.settle().await?;
+                if let Some(sides) = &mut turn.sides {
+                    sides.settle().await?;
+                }
             }
             message = session.receive() => {
                 let Some(message) = message? else {
@@ -2623,7 +2772,7 @@ async fn drive_acp(
                     }
                 }
             }
-            () = publication.changed(cancel) => turn.poll_inbox(errors).await?,
+            () = publication.changed(cancel), if turn.catalog_secrets.is_none() => turn.poll_inbox(errors).await?,
         }
     }
 }
@@ -2680,9 +2829,11 @@ async fn drive(
             _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
-                if turn.sides.has_answers() {
+                if turn.sides.as_ref().is_some_and(Sides::has_answers) {
                     turn.publish_headless_preview(true).await?;
-                    turn.sides.settle().await?;
+                    if let Some(sides) = &mut turn.sides {
+                        sides.settle().await?;
+                    }
                 }
             }
             line = lines.recv() => {

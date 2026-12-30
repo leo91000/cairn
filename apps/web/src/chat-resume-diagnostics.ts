@@ -61,7 +61,7 @@ export function resumeDiagnosticRunStatus(status?: string): ResumeDiagnosticRunS
 }
 
 export function resumeDiagnosticProvider(provider: string): Provider | 'other' {
-  if (provider === 'codex' || provider === 'claude' || provider === 'opencode' || provider === 'antigravity')
+  if (provider === 'codex' || provider === 'claude' || provider === 'opencode' || provider === 'antigravity' || provider === 'acp')
     return provider
   return 'other'
 }

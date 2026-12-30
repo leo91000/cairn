@@ -96,8 +96,8 @@ pub(crate) fn selection(agent: &Value, choice: &AgentFallback) -> Result<Value> 
 
 /// The fallback saved on this conversation's agent, with the choices it leaves to its
 /// defaults.
-fn configured_in(db: &Db<'_>, chat: &str) -> Result<Option<AgentFallback>> {
-    let Some(chat) = db.conversation(chat)? else {
+pub(super) fn configured_in(db: &Db<'_>, chat_id: &str) -> Result<Option<AgentFallback>> {
+    let Some(chat) = db.conversation(chat_id)? else {
         return Ok(None);
     };
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
@@ -111,6 +111,15 @@ fn configured_in(db: &Db<'_>, chat: &str) -> Result<Option<AgentFallback>> {
     else {
         return Ok(None);
     };
+    // The live profile can change providers while the conversation keeps its
+    // original ACP instance. Never move a pinned turn onto the new fallback.
+    if saved.provider == Some(cairn_contracts::AgentProvider::Acp)
+        || db
+            .run(chat_id)?
+            .is_some_and(|run| run["snapshot"]["agent"]["provider"] == "acp")
+    {
+        return Ok(None);
+    }
     crate::coding_agent_configuration::resolve_fallback(db, &chat.agent_id, &saved).map(Some)
 }
 

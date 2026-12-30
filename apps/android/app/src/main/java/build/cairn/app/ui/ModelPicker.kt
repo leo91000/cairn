@@ -59,6 +59,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
+internal const val ACP_COMPATIBILITY =
+    "VM Firecracker Linux x86-64 en mode YOLO uniquement. Chaque conversation garde son instance. Les messages attendent le tour suivant. Plan, pilotage en cours de tour, questions à côté, compaction et modèle de secours sont indisponibles."
+
 internal fun effortLabel(value: String): String =
     when (value) {
         "none" -> "Aucun"
@@ -212,6 +215,7 @@ internal fun ProviderMark(provider: String, size: Dp = 20.dp, tint: Color? = nul
             "claude" -> ClaudeMark
             "opencode" -> OpenCodeMark
             "antigravity" -> GeminiMark
+            ACP -> CairnIcons.Hub
             else -> OpenAiMark
         },
         null,
@@ -273,9 +277,16 @@ internal fun ModelPicker(
     searchCatalog: (suspend (String) -> ModelCatalog?)? = null,
     openConnections: (() -> Unit)? = null,
     onOpen: () -> Unit = {},
+    offeredAgents: List<CodingAgent> =
+        when {
+            field && !fallback -> codingAgents
+            provider == ACP -> listOf(codingAgent(ACP))
+            else -> codingAgents.filterNot { it.provider == ACP }
+        },
     change: (String, String) -> Unit,
 ) {
     var open by rememberSaveable { mutableStateOf(false) }
+    val acp = provider == ACP
     val lastConnection = remember { mutableStateMapOf<String, ConnectionObservation>() }
     val verified = remember(open) { mutableStateMapOf<String, Boolean>() }
     var nextConnectionRequest by remember { mutableLongStateOf(0L) }
@@ -350,7 +361,11 @@ internal fun ModelPicker(
             ?: chosen
     LaunchedEffect(provider, catalog.models, model, inheritedModel, inheriting, disconnected) {
         if (
-            !disconnected && codingAgent(provider).requiresModel && model.isBlank() && !inheriting
+            !acp &&
+                !disconnected &&
+                codingAgent(provider).requiresModel &&
+                model.isBlank() &&
+                !inheriting
         ) {
             onReasoningIntent(ResumeReasoningIntent.Untouched)
             val next =
@@ -385,7 +400,9 @@ internal fun ModelPicker(
     val modelLabel =
         listOfNotNull(
                 selected?.displayName?.ifBlank { selected.model }
-                    ?: model.ifBlank { inheritedModel }.ifBlank { "Modèle par défaut" },
+                    ?: model
+                        .ifBlank { inheritedModel }
+                        .ifBlank { if (acp) "Choisir une instance" else "Modèle par défaut" },
                 route?.providerName?.ifBlank { null },
             )
             .joinToString(" · ")
@@ -429,7 +446,7 @@ internal fun ModelPicker(
         ) {
             var discoveryAttempt by remember { mutableIntStateOf(0) }
             var inventoryCycle by remember { mutableIntStateOf(0) }
-            val checkingConnections = refreshCatalog != null && verified.size < codingAgents.size
+            val checkingConnections = refreshCatalog != null && verified.size < offeredAgents.size
             suspend fun refreshInventory() {
                 val request = ++nextConnectionRequest
                 val fresh = reload() ?: return
@@ -445,7 +462,7 @@ internal fun ModelPicker(
                     inventoryCycle++
                     verified.clear()
                     coroutineScope {
-                        codingAgents.forEach { agent ->
+                        offeredAgents.forEach { agent ->
                             launch {
                                 val request = ++nextConnectionRequest
                                 val fresh = refreshCatalog(agent.provider)
@@ -506,6 +523,10 @@ internal fun ModelPicker(
             val visible = buildList {
                 val filtered =
                     catalog.models.filter { item ->
+                        if (acp && !field) {
+                            val instance = acpInstance(inheritedModel) ?: return@filter false
+                            if (acpInstance(item.model) != instance) return@filter false
+                        }
                         if (item == mergedDefaultAlias) return@filter false
                         if (item == redundantClaudeDefault?.first && explicitMatch != item)
                             return@filter false
@@ -587,7 +608,7 @@ internal fun ModelPicker(
                 }
             val searchCandidates =
                 if (query.isBlank() || changeProvider == null) emptyList()
-                else codingAgents.map { it.provider }.filter { it != provider }
+                else offeredAgents.map { it.provider }.filter { it != provider }
             val searchAgents = searchCandidates.filter {
                 connectionFor(it) == true && (refreshCatalog == null || verified[it] == true)
             }
@@ -737,7 +758,7 @@ internal fun ModelPicker(
                     fun retained(value: String) =
                         value == savedProvider || (!requireConnection && value == provider)
                     val (offered, unconnected) =
-                        codingAgents.partition {
+                        offeredAgents.partition {
                             retained(it.provider) || connectionFor(it.provider) != false
                         }
                     Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
@@ -787,7 +808,7 @@ internal fun ModelPicker(
                     }
                     if (unconnected.isNotEmpty())
                         UnconnectedAgents(unconnected.map { it.provider }, connect)
-                    val alternateAgents = codingAgents.filterNot { retained(it.provider) }
+                    val alternateAgents = offeredAgents.filterNot { retained(it.provider) }
                     if (checkingConnections && alternateAgents.any { it.provider !in verified })
                         Text(
                             "Vérification des connexions…",
@@ -888,6 +909,7 @@ internal fun ModelPicker(
                             )
                         }
                     }
+                if (acp) Note(ACP_COMPATIBILITY)
                 if (refreshError.isNotBlank())
                     Text(
                         refreshError,
@@ -1076,9 +1098,10 @@ internal fun ModelPicker(
                             )
                         }
                     }
-                    reasoningFor()
+                    if (!acp) reasoningFor()
                 }
-                if (catalog.models.isEmpty())
+                if (acp && visible.isEmpty()) Note("Aucun modèle disponible pour cette instance.")
+                if (!acp && catalog.models.isEmpty())
                     Field(
                         "Nom du modèle",
                         model,

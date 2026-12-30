@@ -729,6 +729,7 @@ internal fun ChatPage(
             )
         } else nativeDefaults
     val defaultModel = inheritedAssistant?.model.orEmpty()
+    val incompatibleAcp = composer.incompatibleAcpChoice(knownProvider, defaultModel)
     val defaultReasoning = inheritedAssistant?.reasoning.orEmpty()
     val defaultSpeed = inheritedAssistant?.speed.orEmpty()
     fun chooseProvider(value: String) {
@@ -752,7 +753,8 @@ internal fun ChatPage(
     val planRequested = composer.planning
     val planBlocked = planRequested && (!planAllowed || !planAvailable)
     // A plan request cannot join a turn that can already change files.
-    val steerBlocked = planRequested && chat?.execution?.chatExecution?.plan != true
+    val steerBlocked =
+        currentProvider == ACP || (planRequested && chat?.execution?.chatExecution?.plan != true)
     val skillOptions =
         remember(state.skills, selectedAgent, chat?.projectId, composer.project, chat == null) {
             chatSkills(
@@ -837,7 +839,7 @@ internal fun ChatPage(
         planApproval: PlanApproval? = null,
         confirmed: Boolean = false,
     ) {
-        if (readOnly || noAgent) return
+        if (readOnly || noAgent || incompatibleAcp) return
         if (
             planApproval == null && !confirmed && composer.review.needsConfirmation(composer.text)
         ) {
@@ -2449,7 +2451,7 @@ internal fun ChatPage(
                                         queueExpanded,
                                         { queueExpanded = !queueExpanded },
                                         busy = state.busy,
-                                        canSteer = active,
+                                        canSteer = active && currentProvider != ACP,
                                         paused = chat?.paused == true,
                                         edit = ::edit,
                                         steer = { steerQueued(it) },
@@ -2487,6 +2489,8 @@ internal fun ChatPage(
                                     id == null &&
                                         !noAgent &&
                                         comparisonAgent != null &&
+                                        comparisonAgent.provider in comparisonProviders &&
+                                        chosenProvider in comparisonProviders &&
                                         comparisonAgent.access.sandbox != "read-only" &&
                                         panelProject != null &&
                                         composer.createdId == null &&
@@ -2504,6 +2508,20 @@ internal fun ChatPage(
                                         openChat,
                                     )
                                 }
+                                if (incompatibleAcp)
+                                    TextButton(
+                                        onClick = {
+                                            composer.inheritAgentModel()
+                                            setResumeReasoningIntent(
+                                                ResumeReasoningIntent.Untouched
+                                            )
+                                        },
+                                        enabled = composerEnabled,
+                                    ) {
+                                        Text(
+                                            "Instance ACP incompatible. Reprendre le modèle de l’agent"
+                                        )
+                                    }
                                 if (planBlocked)
                                     Text(
                                         if (planAllowed)
@@ -2738,7 +2756,13 @@ internal fun ChatPage(
                                                         vm.refreshModels(chosenProvider)
                                                     },
                                                     provider = chosenProvider,
-                                                    changeProvider = ::chooseProvider,
+                                                    changeProvider =
+                                                        if (
+                                                            currentProvider == ACP ||
+                                                                chosenProvider == ACP
+                                                        )
+                                                            null
+                                                        else ::chooseProvider,
                                                     onOpen = { writing = true },
                                                     switching = switchingProvider,
                                                     speed = composer.speed,
@@ -2817,6 +2841,7 @@ internal fun ChatPage(
                                             }
                                         val canSend =
                                             !planBlocked &&
+                                                !incompatibleAcp &&
                                                 composerEnabled &&
                                                 composer.rejected.isEmpty() &&
                                                 composer.uploadProgress.isEmpty() &&

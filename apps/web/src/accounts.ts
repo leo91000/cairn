@@ -33,6 +33,7 @@ import {
   BrandGemini,
   BrandOpenAI,
   BrandOpenCode,
+  Cable,
 } from './icons'
 import { keepFocusOn } from './navigation-focus'
 
@@ -67,6 +68,12 @@ export const brands: Record<Provider, {
     tile: 'bg-gemini text-white',
     chosen: 'border-gemini bg-gemini/8 shadow-[0_0_0_1px_var(--color-gemini)]',
   },
+  acp: {
+    icon: Cable,
+    text: 'text-ink',
+    tile: 'bg-ink text-canvas',
+    chosen: 'border-accent bg-accent/8 shadow-[0_0_0_1px_var(--color-accent)]',
+  },
 }
 
 /** The model provider of an Antigravity account signed in with a Google account. */
@@ -86,7 +93,7 @@ export function connectsWithKey(provider: Provider, modelProvider: string | null
 /** What reconnecting this account does: replace its key, or sign in again. */
 export function reconnectLabel(account: Pick<Account, 'provider' | 'modelProvider' | 'state'>) {
   if (connectsWithKey(account.provider, account.modelProvider))
-    return account.modelProvider === 'google-cloud' ? 'Replace credentials' : 'Replace API key'
+    return account.provider === 'antigravity' && account.modelProvider === 'google-cloud' ? 'Replace credentials' : 'Replace API key'
   return account.state === 'pending' ? 'Sign in' : 'Reconnect'
 }
 

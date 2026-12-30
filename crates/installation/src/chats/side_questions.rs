@@ -322,6 +322,7 @@ fn available_reply(
         return Err(SideQuestionUnavailable::BetweenReplies);
     };
     let provider = match Provider::of_run(run) {
+        Ok(Provider::Acp) => return Err(SideQuestionUnavailable::NotOffered),
         Ok(Provider::Opencode) => return Err(SideQuestionUnavailable::Opencode),
         Ok(provider) => provider,
         Err(_) => return Err(SideQuestionUnavailable::UnknownAgent),

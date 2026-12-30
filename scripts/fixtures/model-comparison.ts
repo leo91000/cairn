@@ -8,14 +8,15 @@ import '@fontsource-variable/dm-sans'
 import '@fontsource-variable/manrope'
 import '../../apps/web/src/styles/index.css'
 
+const acp = new URLSearchParams(location.search).has('acp')
 state.authenticated = true
 state.agents.push({
   id: MAIN_AGENT_ID,
   name: 'Engineer',
-  provider: 'codex',
-  model: 'quick',
+  provider: acp ? 'acp' : 'codex',
+  model: acp ? 'first/quick' : 'quick',
   reasoning: '',
-  speed: 'priority',
+  speed: acp ? '' : 'priority',
   timeoutMinutes: 45,
   access: {
     delegation: true,

@@ -255,6 +255,13 @@ fn validate(db: &Db<'_>, agent: &Value, candidates: &[ComparisonCandidate]) -> R
     let [a, b] = candidates else {
         return Err(Error::bad("Choose two candidates."));
     };
+    if Provider::of_agent(agent)? == Provider::Acp
+        || candidates.iter().any(|choice| choice.provider == "acp")
+    {
+        return Err(Error::bad(
+            "ACP instances do not support model comparisons.",
+        ));
+    }
     let first = select_engine(db, agent, &message(a, "Compare")?)?;
     let second = select_engine(db, agent, &message(b, "Compare")?)?;
     Ok([first, second])

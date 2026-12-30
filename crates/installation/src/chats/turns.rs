@@ -574,6 +574,7 @@ pub(crate) fn select_agent(
         text(message, "provider")
     }
     .to_owned();
+    crate::coding_agent::catalog::validate_change(previous, &provider, text(message, "model"))?;
     let inherited_model = text(previous, "model").to_owned();
     let inherited_reasoning = text(previous, "reasoning").to_owned();
     let inherited_speed = text(previous, "speed").to_owned();
@@ -622,6 +623,11 @@ pub(crate) fn select_agent(
     // Another coding agent's run has no speed to keep, even one inherited from its profile.
     if provider != Provider::Codex.as_str() {
         set_speed(agent, "");
+    }
+    if provider == Provider::Acp.as_str()
+        && let Some(agent) = agent.as_object_mut()
+    {
+        agent.remove("fallback");
     }
     agent["provider"] = provider.into();
     Ok(())
@@ -688,7 +694,7 @@ pub(super) fn continue_run(
     let unfinished_handoff = run["status"] != RunStatus::Succeeded
         && run["chatExecution"]["context"].is_string()
         && !run["sessionId"].is_string();
-    let new_input_without_antigravity_session = provider == Provider::Antigravity
+    let new_input_without_antigravity_session = provider.uses_acp_receipts()
         && run["sessionId"].is_null()
         && run["chatExecution"]["messageId"]
             .as_str()
@@ -1108,7 +1114,7 @@ pub(super) fn launch_turn(
             crate::conversation_writers::record_turn(db, &run_id, message)?;
             // The chosen turn can change providers and lose its previous
             // session. Freeze the live input before any admission attempt.
-            if provider == Provider::Antigravity
+            if provider.uses_acp_receipts()
                 || crate::native::policy::supports(&snapshot["snapshot"]["agent"], "native")
             {
                 let input = required(find_message(db, chat_id, message)?, "Message not found")?;

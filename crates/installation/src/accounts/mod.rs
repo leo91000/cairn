@@ -4,6 +4,7 @@
 //! limits, selection by remaining capacity, run leases, usage polling and sign-in
 //! orchestration. Each coding agent's [`Driver`] owns what differs: its official CLI's sign-in
 //! protocol, credential storage, usage reading and the credentials handed to a run.
+mod acp;
 pub mod antigravity;
 pub mod broker;
 pub mod claude;
@@ -194,6 +195,7 @@ impl Provider {
             Provider::Claude => &claude::Claude,
             Provider::Opencode => &opencode::Opencode,
             Provider::Antigravity => &antigravity::Antigravity,
+            Provider::Acp => &acp::Acp,
         }
     }
 }
@@ -743,11 +745,13 @@ impl Accounts {
         let ready = accounts.iter().filter(|a| a.is_ready()).collect::<Vec<_>>();
         let mut compatible = Vec::new();
         for account in ready.iter().copied().filter(|a| a.enabled) {
-            if !matches!(provider, Provider::Opencode | Provider::Antigravity)
-                || provider
-                    .driver()
-                    .supports(s, &account.id, model, "")
-                    .await?
+            if !matches!(
+                provider,
+                Provider::Opencode | Provider::Antigravity | Provider::Acp
+            ) || provider
+                .driver()
+                .supports(s, &account.id, model, "")
+                .await?
             {
                 compatible.push(account);
             }
@@ -761,7 +765,7 @@ impl Accounts {
             format!("Connect a {label} account in Connections before running this agent.")
         } else if ready.iter().all(|a| !a.enabled) {
             format!("Every {label} account is paused. Resume one in Connections to continue.")
-        } else if provider == Provider::Opencode && compatible.is_empty() {
+        } else if matches!(provider, Provider::Opencode | Provider::Acp) && compatible.is_empty() {
             format!(
                 "No enabled {label} account supports model {model}. Choose a model available through your connections or connect its model provider."
             )
@@ -1156,6 +1160,13 @@ impl Accounts {
             return Err(Error::bad("Enter a valid provider API key."));
         }
         self.initialize(s).await?;
+        // Distribution I/O must never hold up admissions for other engines.
+        if provider == Provider::Acp {
+            crate::coding_agent::catalog::authorized(s, model_provider)
+                .await?
+                .prepare(s)
+                .await?;
+        }
         let _selection = self.selection.lock().await;
         let replacing = id.is_some();
         let account = if let Some(id) = id {
@@ -1567,6 +1578,7 @@ mod tests {
             (Provider::Claude, &["home/.claude"]),
             (Provider::Opencode, &["home/.opencode"]),
             (Provider::Antigravity, &["home/.antigravity"]),
+            (Provider::Acp, &["home/.acp"]),
         ] {
             let run = Path::new("/data/runs/run");
             let expected = homes.iter().map(|home| run.join(home)).collect::<Vec<_>>();

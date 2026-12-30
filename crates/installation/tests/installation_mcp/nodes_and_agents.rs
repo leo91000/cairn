@@ -885,7 +885,7 @@ async fn agent_catalog_accepts_current_providers_and_reasoning_through_native_mc
         let schema = &tool["inputSchema"]["definitions"]["AgentSettings"];
         assert_eq!(
             schema["properties"]["provider"]["pattern"],
-            json!("^(codex|claude|opencode|antigravity)$")
+            json!("^(codex|claude|opencode|antigravity|acp)$")
         );
         assert!(schema["properties"]["reasoning"].get("enum").is_none());
     }

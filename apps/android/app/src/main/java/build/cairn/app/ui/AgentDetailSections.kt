@@ -198,7 +198,10 @@ internal fun sectionHelp(section: AgentSection, agent: Agent, agentName: String)
         AgentSection.Sandbox ->
             "Un mode plus strict bloque les exécutions en file qui demandaient plus."
         AgentSection.Engine ->
-            "Utilise le pool partagé de comptes ${providerLabel(agent.provider)} de l’installation. Ce n’est pas une permission."
+            if (agent.provider == ACP)
+                "Cet agent utilise uniquement le compte de l’instance ACP choisie."
+            else
+                "Utilise le pool partagé de comptes ${providerLabel(agent.provider)} de l’installation. Ce n’est pas une permission."
         AgentSection.People ->
             "Les personnes que vous autorisez ici peuvent démarrer des conversations avec $name, les poursuivre et les orienter, répondre à ses questions et programmer cet agent. Tout le monde dans l’installation voit toujours chaque conversation et peut mettre en pause ou arrêter le travail.\n\nLes changements s’appliquent tout de suite ; les messages qu’un membre a déjà mis en file partent quand même, sauf s’ils en sont retirés. Un membre sans accès continue de lire les conversations ; ses programmations sur cet agent sont suspendues jusqu’au retour de l’accès."
         else -> null
@@ -504,11 +507,13 @@ internal fun NodesSection(
     val exclusiveLimit = agent.exclusiveNodes.size == MAX_AGENT_NODES
     val priorityLimit = agent.nodePriorities.size == MAX_AGENT_NODES
 
+    val acp = agent.provider == ACP
+    if (acp) Note("ACP nécessite une VM Firecracker Linux x86-64.")
     SwitchRow(
         "Choix automatique · VM ou natif",
         "Peut utiliser un hôte natif, moins isolé qu’une VM",
         automatic,
-        enabled = editable,
+        enabled = editable && (!acp || automatic),
         help =
             "Les nouvelles conversations suivent les priorités de cet agent, puis les autres machines autorisées disponibles. Les conversations existantes gardent leur environnement jusqu’à une migration explicite.",
     ) { on ->
@@ -519,7 +524,7 @@ internal fun NodesSection(
             "Exécution native sur l’hôte",
             if (native) "Isolation plus faible qu’une VM" else "Dans une VM Firecracker isolée.",
             native,
-            enabled = editable,
+            enabled = editable && (!acp || native),
             power = true,
             help =
                 "Partage le GPU et les outils de l’hôte, avec une isolation plus faible qu’une VM. Chaque machine doit aussi autoriser les personnes qui dirigent cet agent.",
@@ -729,8 +734,15 @@ internal fun NodesSection(
 }
 
 @Composable
-internal fun SandboxSection(value: String, backend: String, change: (String) -> Unit) {
+internal fun SandboxSection(
+    value: String,
+    backend: String,
+    acp: Boolean = false,
+    change: (String) -> Unit,
+) {
+    if (acp) Note("ACP ne prend en charge que YOLO dans une VM Firecracker.")
     SANDBOX_CHOICES.forEach { (key, label, effect) ->
+        if (acp && key != "yolo") return@forEach
         val description =
             when {
                 key != "yolo" || backend == VM_BACKEND -> effect
@@ -952,6 +964,8 @@ internal fun EngineSection(
     configurationEnabled: Boolean,
     saved: Agent?,
     startingFallback: MutableState<Boolean>,
+    resources: AgentResources,
+    open: (AgentSection) -> Unit,
     openConnections: () -> Unit,
     configuration: () -> Unit,
 ) {
@@ -968,6 +982,7 @@ internal fun EngineSection(
         provider = agent.provider,
         changeProvider = { provider ->
             val previous = saved?.takeIf { it.provider == provider }
+            if (provider == ACP) startingFallback.value = false
             update {
                 it.copy(
                     provider = provider,
@@ -989,6 +1004,29 @@ internal fun EngineSection(
         openConnections = openConnections,
     ) { model, reasoning ->
         update { it.copy(model = model, reasoning = reasoning) }
+    }
+    if (agent.provider == ACP) {
+        Note(ACP_COMPATIBILITY)
+        val targets = agent.acpTargets(resources.nodes)
+        Note(
+            if (!resources.nodesLoaded) "Compatibilité des machines indisponible."
+            else
+                "Machines autorisées avec cette cible · ${targets.joinToString { it.name }.ifBlank { "aucune confirmée" }}"
+        )
+        if (agent.access.backend != VM_BACKEND)
+            TextButton(onClick = { open(AgentSection.Nodes) }) { Text("Choisir les machines VM") }
+        if (agent.access.sandbox != "yolo")
+            TextButton(onClick = { open(AgentSection.Sandbox) }) {
+                Text("Vérifier le mode d’exécution")
+            }
+        if (agent.chosenFallback != null)
+            TextButton(
+                onClick = { update { withFallback(it, saved, null) } },
+                enabled = !state.busy,
+            ) {
+                Text("Supprimer le modèle de secours")
+            }
+        return
     }
     FallbackChoice(vm, state, agent, saved, startingFallback, openConnections) { choose ->
         update { withFallback(it, saved, choose(it.chosenFallback)) }

@@ -1273,7 +1273,7 @@ async fn preferred_steering_requires_an_open_provider_for_the_current_attempt() 
                 progress.observe(&json!({ "type": "turn.started" }), now());
                 progress.store_in(db, id)?;
             }
-            assert!(ready()?, "{provider:?}");
+            assert_eq!(ready()?, provider != Provider::Acp, "{provider:?}");
             saved.runner_id = Some(Some("replacement".into()));
             saved.store_in(db, id)?;
             assert!(!ready()?);
@@ -2100,6 +2100,31 @@ async fn compaction_explains_why_it_is_unavailable() {
         Ok(())
     })
     .await;
+}
+
+#[test]
+fn an_acp_follow_up_keeps_its_instance_after_the_live_profile_gains_a_fallback() {
+    let model = format!("{}/native", crate::config::id());
+    let previous = json!({
+        "snapshot": {"agent": {"provider": "acp", "model": model}},
+    });
+    let mut snapshot = json!({
+        "snapshot": {"agent": {
+            "provider": "codex",
+            "model": "new-default",
+            "fallback": {"provider": "claude"},
+            "access": {"backend": "firecracker", "sandbox": "yolo"},
+        }},
+    });
+    select_agent(&mut snapshot, Some(&previous), &json!({})).unwrap();
+    let agent = &snapshot["snapshot"]["agent"];
+    assert_eq!(agent["provider"], "acp");
+    assert_eq!(agent["model"], model);
+    assert!(agent.get("fallback").is_none());
+    crate::provider::Provider::Acp
+        .adapter()
+        .validate_agent(agent)
+        .unwrap();
 }
 
 #[test]
@@ -3320,4 +3345,29 @@ async fn only_person_steering_can_invoke_the_installed_manual_skill() {
         }
         Ok(())
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_new_fallback_on_the_live_agent_cannot_move_a_queued_acp_turn() {
+    with_test_db(|db| {
+        let agent = crate::config::MAIN_AGENT_ID;
+        db.save_conversation_boundary(&json!({"id": "pinned", "agentId": agent}))?;
+        db.set(
+            &format!("agent-fallback:{agent}"),
+            &json!({"provider": "claude", "model": "sonnet"}),
+            None,
+        )?;
+        assert!(fallback::configured_in(db, "pinned")?.is_some());
+        db.add_run_fixture(&json!({
+            "chatId": "pinned",
+            "status": "queued",
+            "snapshot": {"agent": {
+                "provider": "acp",
+                "model": format!("{}/native", crate::config::id()),
+            }},
+        }))?;
+        assert!(fallback::configured_in(db, "pinned")?.is_none());
+        Ok(())
+    })
+    .await;
 }

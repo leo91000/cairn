@@ -27,6 +27,10 @@ import build.cairn.contracts.startModelComparison
 import java.util.UUID
 import kotlinx.serialization.Serializable
 
+// Only providers accepted by ComparisonCandidate can be offered or restored from a draft.
+internal val comparisonProviders = setOf("codex", "claude", "opencode", "antigravity")
+private val comparisonAgents = codingAgents.filter { it.provider in comparisonProviders }
+
 @Serializable
 internal data class ComparisonChoice(
     val provider: String,
@@ -48,6 +52,8 @@ internal data class ComparisonChoice(
 
     /** Pin the defaults that the picker actually displays. */
     fun resolve(agent: Agent, catalog: ModelCatalog): ComparisonCandidate? {
+        if (provider !in comparisonProviders || agent.provider !in comparisonProviders) return null
+
         val defaults = defaults(agent, catalog)
         val entry = selectedModel(catalog, model, defaults.model, provider)
         val name = model.ifBlank { defaults.model.ifBlank { entry?.model.orEmpty() } }
@@ -100,6 +106,7 @@ private fun CandidatePicker(
         speed = choice.speed,
         enabled = !state.busy,
         field = true,
+        offeredAgents = comparisonAgents,
         inherit = true,
         defaultModel = defaults.model,
         defaultReasoning = defaults.reasoning,
@@ -316,7 +323,7 @@ private fun ComparisonSetup(
     var first by
         rememberForm(ComparisonChoice(provider, composer.model, composer.reasoning, composer.speed))
     val other =
-        codingAgents
+        comparisonAgents
             .firstOrNull {
                 it.provider != provider && state.modelCatalogs[it.provider]?.connected == true
             }

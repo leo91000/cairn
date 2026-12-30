@@ -405,6 +405,18 @@ abstract class ComparisonCases {
     }
 
     @Test
+    fun comparisonsExcludeAcpAgentsAndCandidatesEvenForRestoredChoices() {
+        val agent = mainAgentFixture("Agent")
+        val catalog = ModelCatalog(connected = true)
+        val choice = ComparisonChoice("codex", "alpha")
+        val acp = agent.copy(provider = ACP, model = "work/fast")
+
+        assertNotNull(choice.resolve(agent, catalog))
+        assertNull(choice.resolve(acp, catalog))
+        assertNull(ComparisonChoice(ACP, acp.model).resolve(agent, catalog))
+    }
+
+    @Test
     fun restoredLaunchCannotRetainOrResendUnprotectedText() {
         val safe =
             StartModelComparisonInput(

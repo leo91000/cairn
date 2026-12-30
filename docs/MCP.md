@@ -253,7 +253,9 @@ On web or Android, start with a new text draft, one Git project and an agent
 with delegation and a writable managed Linux workspace. **Compare models**
 uses two distinct model or reasoning configurations. Choose one execution slot
 to run sequentially, or two to allow overlap. Each trial consumes its own
-provider quota and uses the agent's usual run limits.
+provider quota and uses the agent's usual run limits. Choose Codex, Claude Code,
+OpenCode or Antigravity. ACP profiles and candidates are excluded because they
+require an instance-bound conversation.
 
 Both public MCP and `cairn_installation` expose the same operations. The
 public grant needs `manage` for preview, `read` for results, and all three
