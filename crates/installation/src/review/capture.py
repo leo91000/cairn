@@ -135,22 +135,21 @@ def resolve(ref):
     return None
 
 
-def pending_merge_heads():
-    # rev-parse MERGE_HEAD returns only the first entry. Read this one
-    # per-worktree Git file without following links or accepting extra refs.
+def worktree_metadata(name, limit):
+    # Read a bounded per-worktree Git file without following links.
     root = os.fsdecode(git("rev-parse", "--absolute-git-dir", limit=4096).removesuffix(b"\n"))
     if not os.path.isabs(root) or os.path.normpath(root) != root:
         raise Unavailable
     try:
         with directory("/", root.split("/")[1:]) as parent:
             try:
-                info = os.stat("MERGE_HEAD", dir_fd=parent, follow_symlinks=False)
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
             except FileNotFoundError:
-                return ()
+                return None
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                    or not 0 < info.st_size <= 16 * 65):
+                    or not 0 < info.st_size <= limit):
                 raise Unavailable
-            with os.fdopen(os.open("MERGE_HEAD", READ, dir_fd=parent), "rb") as source:
+            with os.fdopen(os.open(name, READ, dir_fd=parent), "rb") as source:
                 if os.fstat(source.fileno()) != info:
                     raise Unavailable
                 data = source.read(info.st_size + 1)
@@ -158,9 +157,16 @@ def pending_merge_heads():
                 if (len(data) != info.st_size or end.st_mtime_ns != info.st_mtime_ns
                         or end.st_ctime_ns != info.st_ctime_ns):
                     raise Unavailable
+                return data
     except OSError:
         raise Unavailable from None
 
+
+def pending_merge_heads():
+    # rev-parse MERGE_HEAD returns only the first entry.
+    data = worktree_metadata("MERGE_HEAD", 16 * 65)
+    if data is None:
+        return ()
     refs = data.removesuffix(b"\n").decode("ascii", "replace").split("\n")
     if len(refs) > 16 or not all(OID.fullmatch(ref) for ref in refs):
         raise Unavailable
@@ -168,6 +174,30 @@ def pending_merge_heads():
     if not all(heads) or len(set(heads)) != len(heads):
         raise Unavailable
     return heads
+
+
+def fetch_heads():
+    # A one-off fetch need not update a remote-tracking ref. FETCH_HEAD
+    # also lists fetched tags outside the merge candidates. Never expose
+    # the descriptions or pass them to Git, as they can contain URLs.
+    data = worktree_metadata("FETCH_HEAD", 256 * 1024)
+    if not data:
+        return set()
+    rows = data.removesuffix(b"\n").split(b"\n")
+    if len(rows) > 1024:
+        raise Unavailable
+    objects = set()
+    for row in rows:
+        fields = row.split(b"\t", 2)
+        if len(fields) != 3 or fields[1] not in (b"", b"not-for-merge"):
+            raise Unavailable
+        oid = fields[0].decode("ascii", "replace")
+        if not OID.fullmatch(oid):
+            raise Unavailable
+        objects.add(oid)
+    # Peel annotated tags, ignoring non-commit objects and stale entries.
+    records = git("rev-list", "--ignore-missing", "--no-walk=unsorted", *sorted(objects), "--")
+    return {sha for sha in records.decode().splitlines() if OID.fullmatch(sha)}
 
 
 def path_name(raw, warnings):
@@ -1277,6 +1307,7 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings,
 
     inherited = "rebase" in start
     rebasing = None
+    fetched = set()
     for index in reversed(range(len(log) - 1)):
         sha, action = log[index]
         previous = log[index + 1][0]
@@ -1299,6 +1330,10 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings,
         if step and step[1] == b"start":
             if rebasing:
                 raise Unavailable
+            # A subsequent fetch can overwrite FETCH_HEAD. The start
+            # record names the actual destination, not a replayed commit.
+            if action.startswith(b"pull ") or action.endswith(b" (start): checkout FETCH_HEAD"):
+                fetched.add(sha)
             branch = linked_history(linked, sha, action)
             if branch:
                 paths.setdefault(sha, branch)
@@ -1349,6 +1384,8 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings,
         if re.fullmatch(rb"(?:pull|merge)(?: .*)?: Fast-forward", action):
             if merge_base(previous, sha) != previous:
                 raise Unavailable
+            if action.startswith((b"pull ", b"pull:", b"merge FETCH_HEAD:")):
+                fetched.add(sha)
             if sha not in paths:
                 paths[sha] = (linked_history(linked, sha, action)
                               or integrated_imports(paths, previous, sha, sha))
@@ -1363,6 +1400,11 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings,
         sources = parents.get(sha)
         if not sources:
             raise Unavailable
+        if (sources[0] == previous and 2 <= len(sources) <= 16
+                and re.match(rb"^(?:pull(?: .*)?|merge FETCH_HEAD): Merge made by ", action)):
+            # A pull merge creates a local commit. Only its incoming
+            # parents prove what was fetched.
+            fetched.update(sources[1:])
         if len(sources) > 2 or (len(sources) == 2 and sources[0] != previous):
             paths[sha] = octopus_imports(paths, previous, sources, sha, linked, action, warnings, deadline)
             continue
@@ -1387,15 +1429,16 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings,
         paths[head] = integrated_imports(paths, topic, target, result, rebase=True)
     if head not in paths:
         raise Unavailable
+    branch = paths[head]
     if len(pending) > 1:
-        return octopus_imports(paths, head, pending, None, linked, b"", warnings, deadline)
-    if pending:
+        branch = octopus_imports(paths, head, pending, None, linked, b"", warnings, deadline)
+    elif pending:
         incoming = pending[0]
         branch = linked_history(linked, incoming, b"")
         if branch:
             paths.setdefault(incoming, branch)
-        return integrated_imports(paths, head, incoming, None)
-    return paths[head]
+        branch = integrated_imports(paths, head, incoming, None)
+    return branch, fetched
 
 
 def turn_boundary(start, log):
@@ -1450,6 +1493,10 @@ def turn_commits(start, log, boundary, shared):
     # if it later comes back through one of these fetches.
     fetched.update(sha for sha, action, selector in shared
                    if selector.startswith(b"refs/heads/") and action.startswith(b"fetch "))
+    # Missing or malformed optional metadata cannot invalidate otherwise
+    # verified imports. Unknown incoming commits retain the usual warning.
+    with contextlib.suppress(Unavailable):
+        fetched.update(fetch_heads())
     return local - known, known | fetched | initial
 
 
@@ -1674,8 +1721,8 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         shared = list(history("--all", 512, selectors=True))
         segment = log[:boundary + 1]
         picks = inherited_picks(start, segment, warnings, deadline)
-        branch = import_parents(start, view["head"], segment, pending, shared,
-                                deadline, final, warnings, picks)
+        branch, fetched = import_parents(start, view["head"], segment, pending, shared,
+                                         deadline, final, warnings, picks)
         operations = branch.imports
         if branch.overlaps:
             conflicts.update(branch.overlaps)
@@ -1683,6 +1730,7 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
         if not operations and not mixed and branch.checkout == start["head"]:
             return
         local, verified = turn_commits(start, log, boundary, shared)
+        verified.update(fetched)
         for topic, target in sorted(branch.rebases):
             conflicts.update(replay_conflicts(topic, target, warnings, deadline))
         if branch.checkout != start["head"]:

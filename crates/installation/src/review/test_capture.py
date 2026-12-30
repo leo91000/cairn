@@ -2046,6 +2046,92 @@ class Capture(unittest.TestCase):
         self.git("config", "user.name", "Reviewer")
         self.git("config", "user.email", "review@example.test")
 
+    def assert_nontracking_import(self):
+        self.assertEqual("", self.git("for-each-ref", "refs/remotes/origin/stable"))
+        self.assertEqual([], self.after("progress")["files"])
+        self.write("incoming.txt", "changed locally\n")
+        view = self.after()
+        self.assertEqual([("incoming.txt", "modified")], [(f["path"], f["kind"]) for f in view["files"]])
+        self.assertEqual(["first import", "changed locally"], [line["text"] for line in view["files"][0]["lines"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def check_nontracking_pull(self, strategy):
+        self.prepare_single_branch_clone()
+        if strategy == "--rebase":
+            self.write("topic.txt", "previous work\n")
+            self.commit("Earlier work")
+        self.before()
+        self.git("pull", strategy, "origin", "stable")
+        # A later fetch must not erase the proven pull destination.
+        self.git("fetch", "origin", "main")
+        self.assert_nontracking_import()
+
+    def test_explicit_pull_fast_forward_outside_fetch_refspec(self):
+        self.check_nontracking_pull("--ff-only")
+
+    def test_explicit_pull_merge_outside_fetch_refspec(self):
+        self.check_nontracking_pull("--no-ff")
+
+    def test_explicit_pull_rebase_outside_fetch_refspec(self):
+        self.check_nontracking_pull("--rebase")
+
+    def test_fetch_head_merge_outside_fetch_refspec(self):
+        self.prepare_single_branch_clone()
+        self.before()
+        self.git("fetch", "origin", "stable")
+        self.git("merge", "--no-ff", "--no-edit", "FETCH_HEAD")
+        self.assert_nontracking_import()
+
+    def test_fetch_head_rebase_outside_fetch_refspec(self):
+        self.prepare_single_branch_clone()
+        self.write("topic.txt", "earlier work\n")
+        self.commit("Earlier work")
+        self.before()
+        self.git("fetch", "origin", "stable")
+        self.git("rebase", "FETCH_HEAD")
+        self.assert_nontracking_import()
+
+    def test_nontracking_fetch_peels_annotated_tags_and_ignores_noncommits(self):
+        self.prepare_single_branch_clone()
+        self.git("-C", "../repo", "tag", "-a", "v1", "-m", "New version", "stable")
+        self.git("-C", "../repo", "tag", "blob", "stable:incoming.txt")
+        self.before()
+        self.git("fetch", "--tags", "origin")
+        self.git("merge", "--ff-only", "v1")
+        self.assert_nontracking_import()
+
+    def test_nontracking_pull_keeps_work_committed_locally_then_pushed(self):
+        self.prepare_single_branch_clone()
+        self.before()
+        self.git("fetch", "origin", "stable")
+        self.git("worktree", "add", "-b", "work", "../linked", "FETCH_HEAD")
+        self.write("../linked/local.txt", "local change\n")
+        self.git("-C", "../linked", "add", "local.txt")
+        self.git("-C", "../linked", "commit", "-m", "Local work")
+        self.git("push", "origin", "work:stable")
+        self.git("pull", "--ff-only", "origin", "stable")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+
+    def test_nontracking_fetch_never_guesses_from_a_merge_of_a_raw_object_id(self):
+        self.prepare_single_branch_clone()
+        self.before()
+        self.git("fetch", "origin", "stable")
+        sha = self.git("rev-parse", "FETCH_HEAD")
+        self.git("merge", "--ff-only", sha)
+        metadata = self.repo / ".git/FETCH_HEAD"
+        saved = self.repo.parent / "fetch"
+        metadata.rename(saved)
+        metadata.symlink_to(saved)
+        linked = self.after("progress")
+        metadata.unlink()
+        metadata.write_text(f"{sha}\t\tprivate URL\nbad entry\n")
+        malformed = self.after()
+        for view in (linked, malformed):
+            self.assertIn("origin could not be verified", str(view["warnings"]))
+            self.assertEqual(["incoming.txt", "other.txt"], [f["path"] for f in view["files"]])
+            self.assertNotIn("private URL", str(view))
+
     def check_fetch_into_local_branch(self, *operation):
         self.prepare_single_branch_clone()
         if operation[0] == "rebase":
@@ -2053,14 +2139,8 @@ class Capture(unittest.TestCase):
             self.commit("Earlier work")
         self.before()
         self.git("fetch", "origin", "stable:upstream")
-        self.assertEqual("", self.git("for-each-ref", "refs/remotes/origin/stable"))
         self.git(*operation, "upstream")
-        self.assertEqual([], self.after("progress")["files"])
-        self.write("incoming.txt", "changed locally\n")
-        view = self.after()
-        self.assertEqual([("incoming.txt", "modified")], [(f["path"], f["kind"]) for f in view["files"]])
-        self.assertEqual(["first import", "changed locally"], [line["text"] for line in view["files"][0]["lines"]])
-        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+        self.assert_nontracking_import()
 
     def test_fast_forward_after_fetch_into_local_branch(self):
         self.check_fetch_into_local_branch("merge", "--ff-only")
