@@ -474,6 +474,8 @@ phone.
   message last meant for the same agent and project; the others stay listed. They
   last until the app is closed or shows another installation. The previous page
   stays visible, blurred, until the phone is turned (Android 12 and later).
+  If Android cannot capture the page or the bitmap has been recycled, the
+  conversation opens with its plain background.
 - **Conversation**: the conversations button carries the number of items to read;
   the agent's avatar opens the panel and moves while the agent works.
 
