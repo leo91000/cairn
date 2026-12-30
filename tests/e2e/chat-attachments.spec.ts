@@ -767,12 +767,17 @@ for (const destination of ['local', 'node']) {
     }))
     await page.route('**/secret-references', route => route.fulfill({ json: { accounts: [], profiles: [] } }))
     await signIn(page, `/chats/${chat.id}`)
+
+    // Let the pending request render before opening the attachment menu.
+    const reviewFill = page.getByRole('button', { name: 'Review fill' })
+    await expect(reviewFill).toBeVisible()
+
     const message = page.getByRole('textbox', { name: 'Message', exact: true })
     await message.fill('Draft')
     const dialog = await openDictation(page)
     await dialog.getByRole('button', { name: node ? 'Record for Studio fixture' : 'Dictate on this device' }).click()
     await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
-    await page.getByRole('button', { name: 'Review fill' }).click()
+    await reviewFill.click()
     const consent = page.getByRole('dialog', { name: 'Private 1Password request' })
     await expect(consent).toContainText(request.selector)
     await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
