@@ -188,15 +188,23 @@ pub(crate) fn record_speed(db: &Db<'_>, chat: &str, event: &Value, outcome: &Val
     Ok(())
 }
 
-pub(crate) fn is_parent(db: &Db<'_>, id: &str) -> Result<bool> {
+fn has_entry(db: &Db<'_>, entry: String) -> Result<bool> {
     Ok(db
         .0
         .prepare_cached("SELECT 1 FROM kv WHERE key=?")?
-        .exists([key(id)])?)
+        .exists([entry])?)
+}
+
+pub(crate) fn is_parent(db: &Db<'_>, id: &str) -> Result<bool> {
+    has_entry(db, key(id))
+}
+
+pub(crate) fn selected(db: &Db<'_>, id: &str) -> Result<bool> {
+    has_entry(db, result_key(id))
 }
 
 pub(crate) fn trial(db: &Db<'_>, id: &str) -> Result<bool> {
-    Ok(db.kv(&trial_key(id))?.is_some())
+    has_entry(db, trial_key(id))
 }
 
 pub(crate) fn restrict(run: &mut Value) {
@@ -1117,6 +1125,8 @@ async fn update(
                     record.chosen = Some(id.clone());
                     db.set(&key(&root), &serde_json::to_value(record)?, None)?;
                     db.delete(&trial_key(&id))?;
+                    // Refresh open clients now that the chosen chat allows automation.
+                    db.save_conversation(&active(db, &id)?)?;
                     db.audit(
                         "comparison.chosen",
                         &json!({ "chatId": root, "candidateId": id }),

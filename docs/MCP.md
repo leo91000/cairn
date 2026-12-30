@@ -309,7 +309,9 @@ and quota can change after the preview.
    with its history, checkout and normal agent permissions. The other
    candidate remains independent. Stop it individually if it is still busy.
    Schedule follow-ups or start an automatic goal only after choosing the
-   conversation. Neither is available on an unselected trial.
+   conversation. The optional chat flag `isComparisonTrial` is true while
+   these actions are unavailable. Selection clears the flag on the chosen
+   child and future replies address the user directly.
    Normal environment expiration rules apply.
 
 The relay and MCP execute deadlines still apply. When Git preparation

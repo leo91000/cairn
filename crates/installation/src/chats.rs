@@ -338,6 +338,8 @@ fn conversation_view_with_run(
     let goal = goals::view(db, &chat.id)?;
     let mut view = Chat {
         is_comparison: crate::delegation::comparison::is_parent(db, &chat.id)?,
+        is_comparison_trial: chat.requested_by.is_some()
+            && crate::delegation::comparison::trial(db, &chat.id)?,
 
         scheduled_times: followups::times(db, &chat.id)?,
         followups: None,

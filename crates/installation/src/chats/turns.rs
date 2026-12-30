@@ -944,6 +944,9 @@ pub(super) fn launch_turn(
     }
     if crate::delegation::comparison::trial(db, chat_id)? {
         crate::delegation::comparison::restrict(&mut snapshot);
+    } else if chat.requested_by.is_some() && crate::delegation::comparison::selected(db, chat_id)? {
+        // Preserve the tree for scheduling, but the idle parent expects no report.
+        snapshot["snapshot"]["delegation"] = "selected".into();
     }
     let waking = message["wakeup"].is_object();
     if !waking

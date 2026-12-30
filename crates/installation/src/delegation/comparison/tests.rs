@@ -523,7 +523,16 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
             }),
         )
     };
+    let before = f.s.chat_detail(&a).await.unwrap();
+    assert_eq!(before["isComparisonTrial"], true);
     assert_eq!(choose(&a).await.unwrap()["selectedId"], a);
+    let after = f.s.chat_detail(&a).await.unwrap();
+    assert!(after["isComparisonTrial"].is_null());
+    assert_ne!(before["revision"], after["revision"]);
+    assert_eq!(
+        f.s.chat_detail(&b).await.unwrap()["isComparisonTrial"],
+        true
+    );
     assert!(choose(&b).await.is_err());
     assert_eq!(choose(&a).await.unwrap()["selectedId"], a);
     f.s.chat_send(&a, json!({"id": id(), "text":"Continue with this change"}))
@@ -533,7 +542,14 @@ async fn only_matching_reports_count_and_selection_freezes_the_result() {
     let next = f.s.store.run(&a).await.unwrap();
     assert_eq!(next["status"], "queued");
     assert_eq!(next["sessionId"], format!("session-{a}"));
-    assert_ne!(next["snapshot"]["delegation"], "comparison");
+    assert_eq!(next["snapshot"]["delegation"], "selected");
+    let mut context = next.clone();
+    context["isolated"] = true.into();
+    let instructions = crate::run_output::prompt(&context, true);
+    assert!(instructions.contains("Continue directly with the user"));
+    assert!(instructions.contains(crate::delegation::INSTRUCTIONS));
+    assert!(!instructions.contains(crate::delegation::DELEGATED_INSTRUCTIONS));
+    assert!(!instructions.contains(crate::outcome::DELEGATED_OUTCOME));
     assert_eq!(next["snapshot"]["agent"]["access"]["delegation"], true);
     assert_eq!(
         read(&f.s, parent).await["candidates"][0]["report"],

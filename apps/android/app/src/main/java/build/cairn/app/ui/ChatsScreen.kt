@@ -175,6 +175,7 @@ internal fun ChatPage(
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
     val chat = live.state?.chat?.takeIf { it.id == id }
+    val comparisonTrial = chat?.isComparisonTrial == true
     val savedResumeExecution = chat?.execution
     val savedResumeAgent = savedResumeExecution?.snapshot?.agent
     val savedResumeTurnId = savedResumeExecution?.chatExecution?.messageId
@@ -851,6 +852,7 @@ internal fun ChatPage(
         val command =
             if (planApproval != null || composer.editing != null) null
             else goalCommand(composer.text)
+        if (comparisonTrial && command != null) return
         command
             ?.let { goalProblem(it, chat?.goal != null, plan) }
             ?.let {
@@ -2320,7 +2322,7 @@ internal fun ChatPage(
                             }
                             SideQuestionAnnouncement(sideStatus)
                         }
-                        if (chat != null) {
+                        if (chat != null && !comparisonTrial) {
                             ChatFollowups(
                                 chat,
                                 readOnly || noAgent,
@@ -2352,7 +2354,7 @@ internal fun ChatPage(
                         }
                         val goal = chat?.goal
                         val goalState = chat?.let(::goalState)
-                        if (goal != null && goalState != null)
+                        if (!comparisonTrial && goal != null && goalState != null)
                             GoalBar(goal, goalState, state.busy, !readOnly) { updateGoal(it) }
                         requestPlan?.let { PlanBar(it) }
                         val fallback = chat?.fallback
@@ -2565,15 +2567,19 @@ internal fun ChatPage(
                                         TextButton(onClick = ::clearDraft) { Text("Annuler") }
                                     }
                                 if (composer.editing == null)
-                                    goalHint(composer.text, chat?.goal != null)?.let {
-                                        Text(
-                                            it,
-                                            Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                                .testTag("goal-hint"),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    }
+                                    goalHint(composer.text, chat?.goal != null, comparisonTrial)
+                                        ?.let {
+                                            Text(
+                                                it,
+                                                Modifier.padding(
+                                                        horizontal = 12.dp,
+                                                        vertical = 6.dp,
+                                                    )
+                                                    .testTag("goal-hint"),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                 SensitiveDraftReview(composer, composerEnabled)
                                 if (showSkills)
                                     SkillSuggestions(
@@ -2827,8 +2833,12 @@ internal fun ChatPage(
                                         val hasDraft =
                                             composer.text.isNotBlank() ||
                                                 composer.attachments.isNotEmpty()
+                                        val goalDraft =
+                                            composer.editing == null &&
+                                                goalCommand(composer.text) != null
                                         if (
                                             chat != null &&
+                                                !comparisonTrial &&
                                                 !compact &&
                                                 composer.editing == null &&
                                                 !readOnly &&
@@ -2836,7 +2846,7 @@ internal fun ChatPage(
                                                 !planRequested &&
                                                 composer.attachments.isEmpty() &&
                                                 !composer.review.needsConfirmation(composer.text) &&
-                                                goalCommand(composer.text) == null
+                                                !goalDraft
                                         )
                                             RoundAction(
                                                 "Programmer un message",
@@ -2847,7 +2857,8 @@ internal fun ChatPage(
                                                 followupEditor = FollowupEditor(composer.text)
                                             }
                                         val canSend =
-                                            !planBlocked &&
+                                            !(comparisonTrial && goalDraft) &&
+                                                !planBlocked &&
                                                 !incompatibleAcp &&
                                                 composerEnabled &&
                                                 composer.rejected.isEmpty() &&

@@ -351,6 +351,7 @@ test.describe('Model comparison', () => {
           agentId: '00000000-0000-4000-8000-000000000001',
           projectId: 'project',
           isComparison: id === 'parent',
+          isComparisonTrial: results.candidates.some(candidate => candidate.chatId === id) && results.selectedId !== id,
           messages: [],
           questions: [],
           sideQuestions: [],
@@ -606,6 +607,43 @@ test.describe('Model comparison', () => {
     await page.goBack()
     await expect(view).toContainText('Chosen')
     await expect(view.getByRole('button', { name: 'Continue with A' })).toHaveCount(0)
+  })
+
+  test('only the chosen candidate can schedule messages or start a goal', async ({ page }) => {
+    await simulate(page)
+    const messages: unknown[] = []
+    await page.route('**/api/chats/quick/messages', (route) => {
+      const message = route.request().postDataJSON()
+      messages.push(message)
+      return route.fulfill({ json: message })
+    })
+
+    await page.goto(`${comparisonUrl()}#/chats/parent`)
+    const view = page.getByRole('region', { name: 'Model comparison' })
+    await view.getByRole('region', { name: 'Candidate A' }).getByRole('link', { name: 'Open conversation' }).click()
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    const send = page.getByRole('button', { name: 'Send', exact: true })
+    const schedule = page.getByRole('button', { name: 'Schedule message' })
+    await composer.fill('Check the search filters.')
+    await expect(send).toBeEnabled()
+    await expect(schedule).toHaveCount(0)
+
+    const objective = 'Verify the search filters.'
+    await composer.fill(`/goal ${objective}`)
+    await expect(page.getByTestId('goal-hint')).toContainText('Choose this candidate')
+    await expect(send).toBeDisabled()
+    await composer.press('Control+Enter')
+    await expect(composer).toHaveValue(`/goal ${objective}`)
+    await composer.fill('')
+
+    await page.goBack()
+    await view.getByRole('button', { name: 'Continue with A' }).click()
+    await expect(schedule).toBeVisible()
+    await composer.fill(`/goal ${objective}`)
+    await expect(page.getByTestId('goal-hint')).toContainText('what to achieve')
+    await send.click()
+    await expect(composer).toHaveValue('')
+    expect(messages).toEqual([expect.objectContaining({ text: objective, goal: true })])
   })
 
   test('a running comparison reopens with separate stop controls and clears results on revocation', async ({ page }) => {

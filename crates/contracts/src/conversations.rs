@@ -399,6 +399,10 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub is_comparison: bool,
+    /// Unselected trial. Scheduled messages and automatic goals require selection first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub is_comparison_trial: bool,
     /// Confirmed send times for the calendar. Message bodies are detail-only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number[]")]

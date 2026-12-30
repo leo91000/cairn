@@ -27,6 +27,10 @@ export interface Chat {
  */
   isComparison?: boolean
   /**
+   * Unselected trial. Scheduled messages and automatic goals require selection first.
+   */
+  isComparisonTrial?: boolean
+  /**
    * Confirmed send times for the calendar. Message bodies are detail-only.
    */
   scheduledTimes?: number[]

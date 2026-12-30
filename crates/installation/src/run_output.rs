@@ -717,6 +717,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
         },
         requested = if run["isolated"] == true
             && !trial
+            && run["snapshot"]["delegation"] != "selected"
             && (run["requestedBy"].is_object() || run["snapshot"]["delegation"] == "delegated")
         {
             format!(" {}", crate::outcome::DELEGATED_OUTCOME)
@@ -743,6 +744,16 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
                 )
             }
             (true, "requester") => format!(" {}", crate::delegation::INSTRUCTIONS),
+            (true, "selected") => {
+                let tools = if access["delegation"] == true {
+                    crate::delegation::INSTRUCTIONS
+                } else {
+                    ""
+                };
+                format!(
+                    " The user chose this solution. Continue directly with the user in this workspace. The comparison is over and its JSON report format no longer applies. {tools}"
+                )
+            }
             (true, "delegated") => {
                 let tools = if access["delegation"] == true {
                     crate::delegation::INSTRUCTIONS

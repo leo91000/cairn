@@ -113,6 +113,9 @@ abstract class ComparisonCases {
                 projectId = project.id,
                 isComparison = true,
             )
+        val trial =
+            Chat(id = RIGHT, agentId = agent.id, projectId = PROJECT, isComparisonTrial = true)
+        val chosen = trial.copy(id = LEFT, isComparisonTrial = null)
         val previews = CopyOnWriteArrayList<PreviewModelComparisonInput>()
         val launches = CopyOnWriteArrayList<StartModelComparisonInput>()
         val actions = CopyOnWriteArrayList<JsonObject>()
@@ -135,6 +138,12 @@ abstract class ComparisonCases {
                                 "/projects" ->
                                     wireJson.encodeToString(ListProjectsOutput(listOf(project)))
                                 "/chats/$PARENT" -> wireJson.encodeToString(parent)
+                                "/chats/$RIGHT" -> wireJson.encodeToString(trial)
+                                "/chats/$LEFT" -> wireJson.encodeToString(chosen)
+                                "/chats/$RIGHT/stream" ->
+                                    return stateBatchResponse(LiveState(chat = trial))
+                                "/chats/$LEFT/stream" ->
+                                    return stateBatchResponse(LiveState(chat = chosen))
                                 // A disconnected catalog cannot invalidate a configured model.
                                 "/codex/models" -> """{"connected":false}"""
                                 "/claude/models" ->
@@ -389,12 +398,37 @@ abstract class ComparisonCases {
                 assertEquals(RIGHT, actions.first().getValue("candidateId").jsonPrimitive.content)
                 val requestId = actions.first().getValue("requestId").jsonPrimitive.content
                 assertEquals(4, UUID.fromString(requestId).version())
+
+                compose.onNodeWithText("Ouvrir B").performScrollTo().performClick()
+                assertEquals(RIGHT, opened.get())
+                compose.runOnIdle { chatId = opened.getAndSet(null) }
+                await(hasSetTextAction() and isEnabled())
+                val field = compose.onNode(hasSetTextAction())
+                field.performClick().performTextReplacement("Vérifier le tri")
+                val send = compose.onNodeWithTag("conversation-send")
+                val schedule = compose.onNodeWithContentDescription("Programmer un message")
+                await(hasTestTag("conversation-send") and isEnabled())
+                schedule.assertDoesNotExist()
+                field.performTextReplacement(" /goal Vérifier le tri")
+                compose
+                    .onNodeWithTag("goal-hint")
+                    .assertTextContains("Choisissez cette solution", substring = true)
+                send.assertIsNotEnabled()
+
+                compose.runOnIdle { chatId = PARENT }
                 await(hasTestTag("comparison-choose-A") and isEnabled())
                 compose.onNodeWithTag("comparison-choose-A").performScrollTo().performClick()
                 await(hasText("A · Terminé · Solution retenue"))
                 assertEquals(LEFT, opened.get())
                 assertEquals("choose", actions.last().getValue("action").jsonPrimitive.content)
                 assertEquals(LEFT, actions.last().getValue("candidateId").jsonPrimitive.content)
+
+                compose.runOnIdle { chatId = opened.get() }
+                await(hasSetTextAction() and isEnabled())
+                field.performClick().performTextReplacement("Vérifier le tri")
+                await(hasContentDescription("Programmer un message") and isEnabled())
+                field.performTextReplacement("/goal Vérifier le tri")
+                send.assertIsEnabled()
             } finally {
                 compose.runOnIdle { mounted = false }
                 compose.waitForIdle()

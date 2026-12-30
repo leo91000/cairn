@@ -21,7 +21,9 @@ unchanged or unknown test setup, requested and observed
 models, human intervention and unavailable metrics. Test and file results are
 reported by the candidates. Readers can inspect either conversation, and
 authorized users can stop one or both tasks, retry an eligible candidate or
-choose a solution and continue in that conversation.
+choose a solution and continue in that conversation. Both clients allow ordinary
+messages in trials, hide scheduling and explain why `/goal` is unavailable.
+Choosing a solution restores scheduling and goals in that conversation only.
 
 Android keeps unconfirmed request IDs across process restarts until confirmation
 or local logout. Re-entering the same task and settings at the same revision

@@ -138,7 +138,12 @@ import { useConversationSide } from '../conversation-side'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { needsAnswer, recentPairs } from '../fil-home'
 import { launchMessage } from '../first-send'
-import { commandText, goalCommand, goalProblem } from '../goal'
+import {
+  commandText,
+  goalCommand,
+  goalDraft,
+  goalProblem,
+} from '../goal'
 import { savedIsCurrent } from '../history-cache'
 import {
   ArrowUp,
@@ -719,13 +724,8 @@ const {
     void nextTick(() => textarea.value?.focus())
   },
 })
-const goalHint = computed(() => {
-  if (editing.value || !/^\/g(?:o(?:a(?:l(?:\s[\s\S]*)?)?)?)?$/i.test(draft.value))
-    return ''
-  return detail.value?.goal
-    ? '/goal replaces the current goal. You can also type /goal pause, /goal resume or /goal clear.'
-    : '/goal followed by what to achieve: Cairn starts turn after turn until the agent has verified it is done.'
-})
+// A queued message keeps its original kind when edited.
+const draftGoal = computed(() => goalDraft(editing.value ? '' : draft.value, detail.value))
 const hasDraft = computed(() => !!draft.value.trim() || attachments.value.length > 0)
 
 // As on Android, a run waiting on its background work is still active.
@@ -971,7 +971,7 @@ const targetReady = computed(() => {
     return !!agentId.value
   return draftAccess.value !== null && canUseAgent(draftAccess.value, agentId.value)
 })
-const canSend = computed(() => !detail.value?.isComparison && targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
+const canSend = computed(() => !detail.value?.isComparison && targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value && !draftGoal.value.blocked
   && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
 const steerBlocked = computed(() => currentProvider.value === 'acp' || (planning.value && !detail.value?.execution?.chatExecution?.plan))
@@ -1096,7 +1096,7 @@ const offersComparison = computed(() => !chatId.value && !createdChat.value && t
   && selectedAgent.value.provider !== 'acp' && chosenProvider.value !== 'acp'
   && worksIn(selectedAgent.value, panelProject.value.id))
 const canCompare = computed(() => offersComparison.value && canSend.value && !planning.value
-  && !attachments.value.length && !goalCommand(draft.value))
+  && !attachments.value.length && !draftGoal.value.command)
 watch([canCompare, agentId, projectId], () => {
   comparing.value = false
 })
@@ -1529,8 +1529,7 @@ async function compare(input: StartModelComparisonInput) {
 async function send(mode: 'queue' | 'steer' = 'queue', planApproval?: { sourceId: string, revision: string }) {
   const originalDraft = draft.value
   const originalPlan = planning.value
-  // Editing a queued message keeps what it is: only a new message sets or changes the goal.
-  const command = planApproval || editing.value ? null : goalCommand(originalDraft)
+  const command = planApproval ? null : draftGoal.value.command
   if (readOnly.value || noAgent.value || (!planApproval && !canSend.value) || busy.value)
     return
   const problem = command && goalProblem(command, !!detail.value?.goal, originalPlan)
@@ -3077,7 +3076,7 @@ function key(event: KeyboardEvent) {
             </details>
             <!-- Each conversation shows its own bar: switching shows the next one at rest. -->
             <ChatFollowups
-              v-if="detail"
+              v-if="detail && !detail.isComparisonTrial"
               :key="`followups:${streamPath}`"
               ref="followups"
               :chat="detail"
@@ -3086,7 +3085,7 @@ function key(event: KeyboardEvent) {
               @scheduled="scheduledDraft"
             />
             <GoalBar
-              v-if="detail?.goal"
+              v-if="detail?.goal && !detail.isComparisonTrial"
               :key="`goal:${streamPath}`"
               :chat="detail"
               :busy="busy"
@@ -3155,8 +3154,13 @@ function key(event: KeyboardEvent) {
                 >
                   {{ planUnavailableMessage }}
                 </p>
-                <p v-if="goalHint" class="mb-1.5! px-2 text-xs text-muted" data-testid="goal-hint">
-                  {{ goalHint }}
+                <p
+                  v-if="draftGoal.hint"
+                  role="status"
+                  class="mb-1.5! px-2 text-xs text-muted"
+                  data-testid="goal-hint"
+                >
+                  {{ draftGoal.hint }}
                 </p>
                 <div v-if="reviewItems.length || hideNext" class="mb-2 grid max-h-36 gap-2 overflow-auto rounded-xl bg-soft p-2 text-xs">
                   <p role="status">
@@ -3289,7 +3293,7 @@ function key(event: KeyboardEvent) {
                        leftover draft cannot be sent, so stopping stays offered. -->
                   <div class="flex shrink-0 items-center gap-1">
                     <button
-                      v-if="detail && !editing && !readOnly && !noAgent && !planning && !attachments.length && !detections.some(entry => entry.include) && !compactComposer && !goalCommand(draft)"
+                      v-if="detail && !detail.isComparisonTrial && !editing && !readOnly && !noAgent && !planning && !attachments.length && !detections.some(entry => entry.include) && !compactComposer && !draftGoal.command"
                       type="button"
                       class="round-action text-muted hover:bg-hover"
                       aria-label="Schedule message"
