@@ -3304,3 +3304,65 @@ async fn rejected_registrations_compare_named_outcomes_when_the_aggregate_is_unc
         assert!(result["pluginResult"][details].is_null());
     }
 }
+
+#[tokio::test]
+async fn rejected_registrations_compare_pending_checks_against_a_held_follow_snapshot() {
+    let f = Fixture::new().await;
+    let task = f.target().await;
+    let a = pr_checks::check("A", "IN_PROGRESS", None, true);
+    let b = pr_checks::check("B", "COMPLETED", Some("SUCCESS"), true);
+    let mut node = pr_checks::follow_pr();
+    let pr = pr_checks::pr(&[a.clone(), b], &["A", "B"]);
+    node["baseRef"] = pr["baseRef"].clone();
+    node["commits"] = pr["commits"].clone();
+    f.github.state(&json!({"pr": node}));
+    let read = json!({
+        "type": "github_follow",
+        "kind": "pull",
+        "projectId": f.project,
+        "number": 7,
+    });
+    let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+    let group = f.group("all", vec![read, finished]).await.unwrap();
+    let prior = &group["wakeup"]["members"][0]["observation"]["pluginResult"];
+    assert_eq!(prior["checks"], "pending");
+    assert_eq!(prior["checkDetails"][1]["state"], "success");
+
+    let checks = json!({
+        "type": "github_pr_checks",
+        "projectId": f.project,
+        "prNumber": 7,
+        "headSha": SHA,
+    });
+    for rerun in [false, true] {
+        if rerun {
+            let b = pr_checks::check("B", "IN_PROGRESS", None, true);
+            node["commits"] = pr_checks::pr(&[a.clone(), b], &["A", "B"])["commits"].clone();
+            f.github.state(&json!({"pr": node}));
+        }
+        assert_eq!(
+            f.group("all", vec![checks.clone(), f.github_condition()])
+                .await
+                .unwrap_err(),
+            502
+        );
+        let detail = f.s.chat_detail(&f.chat).await.unwrap();
+        let held = &detail["wakeup"]["members"][0]["observation"];
+        if rerun {
+            assert_eq!(held["state"], "unavailable", "{held}");
+            assert!(held["pluginResult"].is_null());
+        } else {
+            assert_eq!(
+                held["pluginResult"]["checkDetails"][1]["state"], "success",
+                "{held}"
+            );
+        }
+    }
+    f.finish().await;
+    f.set_status(&task, "succeeded").await;
+    wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+    let ready = f.s.chat_detail(&f.chat).await.unwrap();
+    let result = &ready["wakeup"]["observation"]["members"][0]["result"];
+    assert_eq!(result["state"], "unavailable");
+    assert!(result["pluginResult"].is_null());
+}

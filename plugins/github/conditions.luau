@@ -426,17 +426,14 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
             pending += 1
         end
     end
-    if not input.follow and not failure and not cancelled and pending > 0 then
-        return nil
-    end
     local conclusion = if failure then "failure"
         elseif cancelled then "cancelled"
         elseif pending > 0 then "pending"
         elseif #selected == 0 and count(required) == 0 then "no_required_checks"
         else "success"
-    -- Follow reports use a single bounded list. An unposted requirement
+    -- Follow and private pending reports use a single bounded list. An unposted requirement
     -- competes for space with other pending checks, ahead of passes.
-    if input.follow then
+    if input.follow or conclusion == "pending" then
         for _, name in missing do
             table.insert(selected, { name = name, type = "missing", state = "pending" })
         end
@@ -461,6 +458,18 @@ local function evaluate(name: string, input: any, required: any, checks: { any }
             checks = shown,
             truncated = total > #shown,
         }
+    end
+
+    if conclusion == "pending" then
+        -- A rejected replacement must still disprove individual passes
+        -- held by a previous wait. Nothing here resolves a pending check.
+        while #shown > 0 and #cairn.json.encode(shown) > 63000 do
+            for _ = 1, math.min(10, #shown) do
+                table.remove(shown)
+            end
+        end
+        input.observed.pending = cairn.array(shown)
+        return nil
     end
 
     local function named(state: string): string
@@ -661,6 +670,8 @@ return {
             repository = repository(event),
             prNumber = event.input.prNumber,
             headSha = observed.head,
+            conclusion = if observed.pending then "pending" else "unknown",
+            checks = observed.pending,
         } else nil
         if not ok then
             if getmetatable(result) == Unavailable then
