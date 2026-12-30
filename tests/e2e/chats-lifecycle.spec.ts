@@ -1967,10 +1967,18 @@ isolatedWorkspaceTest('fork a conversation at a delivered message and continue i
 isolatedWorkspaceTest('the floating composer expands on focus and keeps a draft while reading', async ({ page, workspace }) => {
   isolatedWorkspaceTest.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
-  await sendMessageAndWaitForSuccess(workspace, chat.id, 'Review the mobile layout.')
+  const prompt = 'Review the mobile layout.'
+  const reply = 'The layout fits on a phone.'
+  workspace.service.chatRun(chat.id, prompt)
+  workspace.service.store.seedEvents(chat.id, [
+    { type: 'chat.user', text: prompt, payload: { messageId: randomUUID(), text: prompt } },
+    { type: 'item.completed', text: reply, payload: { item: { id: 'reply', type: 'agent_message', text: reply } } },
+  ])
+
   await page.setViewportSize({ width: 390, height: 844 })
   await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
   await signIn(page, `/chats/${chat.id}`)
+  await expect(page.locator('.activity-message').filter({ hasText: reply })).toBeVisible()
   const input = page.getByRole('textbox', { name: 'Message', exact: true })
   const expand = page.getByRole('button', { name: 'Expand composer' })
   const form = page.locator('.chat-composer')
@@ -1986,7 +1994,7 @@ isolatedWorkspaceTest('the floating composer expands on focus and keeps a draft 
   await expect(page.getByRole('button', { name: 'Collapse composer' })).toBeVisible()
   await expect.poll(() => form.evaluate(el => el.getBoundingClientRect().height)).toBeGreaterThan(80)
   await input.fill('Check the keyboard too.')
-  await page.locator('.user-bubble').first().click()
+  await page.locator('.user-bubble').filter({ hasText: prompt }).click()
   await expect(expand).toBeVisible()
   await expand.click()
   await expect(input).toBeFocused()
