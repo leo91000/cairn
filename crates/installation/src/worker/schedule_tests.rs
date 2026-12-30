@@ -2042,20 +2042,33 @@ async fn restart_provider_failure_reserves_each_retry_once_and_keeps_its_ceiling
 
 #[tokio::test]
 async fn antigravity_reserves_the_same_delayed_retry_after_local_or_managed_restart() {
+    use crate::background_jobs::controller::TurnReceipt;
     use axum::{Json, Router, routing::get};
+    use std::sync::atomic::AtomicUsize;
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server =
-        tokio::spawn(async move {
-            let app = Router::new().route("/runs/runner/turn/controller-turn", get(|| async {
-            Json(json!({
-                "attemptId": "runner", "turnId": "controller-turn", "generation": "generation",
-                "code": 1, "logStart": 10, "logEnd": 20,
-            }))
-        }));
-            axum::serve(listener, app).await.unwrap();
-        });
+    let receipt = TurnReceipt {
+        attempt_id: "runner".into(),
+        turn_id: "controller-turn".into(),
+        generation: "generation".into(),
+        code: 1,
+        log_start: 10,
+        log_end: 20,
+    };
+    let wrong_turn = TurnReceipt {
+        turn_id: "other-turn".into(),
+        ..receipt.clone()
+    };
+
+    let receipt_reads = Arc::new(AtomicUsize::new(0));
+    let reads = receipt_reads.clone();
+    let app = Router::new().route(
+        "/runs/runner/turn/controller-turn",
+        get(move || async move {
+            reads.fetch_add(1, Ordering::Relaxed);
+            Json(receipt)
+        }),
+    );
+    let (url, server) = serve_locally(app).await;
     let (_root, service, _chat, run, _workspace) = fixture_with_runner(url).await;
     for managed in [false, true] {
         let not_before = now() + 42_000;
@@ -2082,19 +2095,9 @@ async fn antigravity_reserves_the_same_delayed_retry_after_local_or_managed_rest
         saved.store(&service.store, &run).await.unwrap();
         assert_eq!(saved.confirmed_provider_failure().is_some(), !managed);
         if managed {
-            let receipt = super::super::execution::read_provider_failure_receipt(
-                &service,
-                &run,
-                &saved,
-                Some(now() + 1_000),
-            )
-            .await
-            .unwrap();
-            let wrong = crate::background_jobs::controller::TurnReceipt {
-                turn_id: "other-turn".to_owned(),
-                ..receipt.clone()
-            };
-            assert!(!saved.record_provider_retry_receipt(&wrong));
+            assert!(!saved.record_provider_retry_receipt(&wrong_turn));
+            assert_eq!(saved.provider_receipt_to_observe(), Some("controller-turn"));
+
             let live = super::super::checkpoint::Checkpoint::new(
                 service.store.clone(),
                 run.clone(),
@@ -2136,6 +2139,8 @@ async fn antigravity_reserves_the_same_delayed_retry_after_local_or_managed_rest
             .await
             .unwrap();
     }
+
+    assert_eq!(receipt_reads.load(Ordering::Relaxed), 1);
     server.abort();
 }
 
