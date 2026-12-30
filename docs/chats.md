@@ -63,8 +63,10 @@ Cairn checks for changes every 30 seconds. Unchanged samples are skipped.
 The combined transport budget per turn allows 2 MiB of provisional data and
 4 MiB of final comparisons. On a hard stop, the latest available sample
 may be the only available evidence. A stop before the first sample can leave
-no capture. Failed and interrupted adapters attempt a final capture. A stop
-limits that work to leave time for the native pause receipt. The
+no capture. Failed and interrupted adapters attempt a final capture.
+After a failure, the capture has up to five seconds from the first failure
+event across all repositories. A stop limits that work to leave time for
+the native pause receipt. The
 installation keeps the newest 128 comparisons per conversation, including
 the other Git views. Review access follows the active conversation, agent
 permissions and project configuration. Renaming a project or editing its

@@ -1603,14 +1603,49 @@ def range_step(operation, initial, conflicts, warnings):
     return before, after, before, after, protected
 
 
-def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, initial, final, warnings, contents, deadline):
+def recorded_renames(topic_head, tip, moves, common, incoming, topic, merged, conflicts,
+                     initial, warnings, deadline):
+    # A topic edit can precede an exact rename in a separate commit. Its
+    # final blob no longer identifies the source in the common tree.
+    candidates = {path for path in (common.keys() & incoming.keys()) - topic.keys() - merged.keys()
+                  if common[path] != incoming[path] and path not in conflicts}
+    if not candidates or not topic.keys() - common.keys():
+        return
+    if moves is None:
+        # A regular merge does not otherwise need to walk the topic.
+        # Unavailable evidence leaves the original mixed path visible.
+        try:
+            _, moves = topic_patches(topic_head, tip, warnings, deadline)
+        except Unavailable:
+            return
+    for target, source in moves.items():
+        if (source not in candidates or target in common or target in incoming
+                or target not in topic or target not in merged or target in conflicts):
+            continue
+        # Align the comparison with the name at turn start. apply_import
+        # still has to verify the merged bytes, including any resolution.
+        if target in initial and source not in initial:
+            common[target] = common.pop(source)
+            incoming[target] = incoming.pop(source)
+        elif source in initial and target not in initial:
+            topic[source] = topic.pop(target)
+            merged[source] = merged.pop(target)
+
+
+def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, initial, final, warnings,
+                 contents, deadline, moves):
     if not prefix and not nested:
         return
     topic = tree(topic_head, warnings)
     merged = tree(integrated, warnings) if integrated else final
     if prefix == tip:
         common = tree(merge_base(topic_head, tip), warnings)
-        yield common, tree(prefix, warnings), topic, merged, conflicts
+        incoming = tree(prefix, warnings)
+        if not integrated:
+            merged = merged.copy()
+        recorded_renames(topic_head, tip, moves, common, incoming, topic, merged, conflicts,
+                         initial, warnings, deadline)
+        yield common, incoming, topic, merged, conflicts
         return
 
     full = tree(tip, warnings)
@@ -1689,35 +1724,83 @@ def check_merge(ours, ancestor, theirs, actual, contents, deadline):
         raise Unavailable
 
 
-def replay_conflicts(topic, target, warnings, deadline):
-    # A later commit may revert or move an earlier conflicting edit. Even
-    # accepting upstream at every stop can leave no "continue" reflog entry.
-    # Check the original patches in order before excluding clean imports.
-    commits = git("rev-list", "--topo-order", "--no-merges", "--max-count=129",
+def topic_patches(topic, target, warnings, deadline):
+    records = git("rev-list", "--topo-order", "--no-merges", "--parents", "--max-count=129",
                   topic, "^" + target, "--").decode().splitlines()
+    commits = [record.split() for record in records]
     if len(commits) < 2:
-        return set()
+        return {}, {}
     if len(commits) > 128:
         raise Unavailable
 
     edits = collections.defaultdict(list)
+    candidates = {}
+    linear = commits[0][0] == topic and all(
+        newer[1:] == [older[0]] for newer, older in zip(commits, commits[1:])
+    )
     remaining = 4 * MIB
-    for commit in reversed(commits):
+    for commit, *_ in reversed(commits):
         if time.monotonic() >= deadline:
             raise Unavailable
         data = git("diff-tree", "-r", "-z", "--raw", "--no-commit-id", "--no-renames",
                    "--no-abbrev", "--no-ext-diff", "--no-textconv", commit, "--", limit=remaining)
         remaining -= len(data)
-        for path, old, new in changed_entries(data, warnings):
+        changes = list(changed_entries(data, warnings))
+        if linear:
+            before = {path: old for path, old, _ in changes if old}
+            after = {path: new for path, _, new in changes if new}
+            moved, _ = renames(before, after)
+            candidates.update(moved)
+        for path, old, new in changes:
             edits[path].append((old, new))
+
+    moves = {}
+    if candidates and commits[-1][1:] == [merge_base(topic, target)]:
+        for destination, source in candidates.items():
+            # Require one unique move with no path reuse. Join the edit
+            # histories so the move does not look like a conflicting delete.
+            left, right = edits[source], edits[destination]
+            if (left[-1][1] or right[0][0] or not all(old and new for old, new in left[:-1])
+                    or not all(old and new for old, new in right[1:])):
+                continue
+            moves[destination] = source
+        for destination, source in moves.items():
+            previous, _ = edits[source].pop()
+            following = edits.pop(destination)
+            renamed = following[0][1]
+            if previous != renamed:
+                edits[source].append((previous, renamed))
+            edits[source].extend(following[1:])
+    return edits, moves
+
+
+def replay_conflicts(topic, target, warnings, deadline):
+    # A later commit may revert or move an earlier conflicting edit. Even
+    # accepting upstream at every stop can leave no "continue" reflog entry.
+    # Check the original patches in order before excluding clean imports.
+    edits, moves = topic_patches(topic, target, warnings, deadline)
+    if not any(len(patches) > 1 for patches in edits.values()):
+        return set(), moves
 
     # Single edits are already checked by apply_import. For repeated edits,
     # retain only one synthetic blob at a time and never write Git objects.
     incoming = tree(target, warnings)
+    common = tree(merge_base(topic, target), warnings)
+    upstream, _ = renames(common, incoming)
+    moved = set(moves.values()) | moves.keys()
+    destinations = {source: name for name, source in upstream.items()
+                    if name not in edits and name not in moved and source not in moved}
     blocked = set()
     for path, patches in edits.items():
+        if len(patches) < 2:
+            continue
         current = incoming.get(path)
-        if len(patches) == 1 or current == patches[0][0]:
+        # An exact upstream rename carries the same preimage to the new
+        # path. A competing destination, delete or re-add is not equivalent.
+        if (path in destinations and patches[0][0] == common[path]
+                and all(old and new for old, new in patches)):
+            current = incoming[destinations[path]]
+        if current == patches[0][0]:
             continue
         transient = {}
         for old, new in patches:
@@ -1735,7 +1818,7 @@ def replay_conflicts(topic, target, warnings, deadline):
                 break
             if merged is not None:
                 transient = {current[1]: base64.b64encode(merged).decode()}
-    return blocked
+    return blocked, moves
 
 
 def reset_checkout(initial, checkout, final, warnings):
@@ -1784,8 +1867,10 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
             return
         local, verified = turn_commits(start, log, boundary, shared)
         verified.update(fetched)
+        recorded = {}
         for topic, target in sorted(branch.rebases):
-            conflicts.update(replay_conflicts(topic, target, warnings, deadline))
+            blocked, recorded[topic, target] = replay_conflicts(topic, target, warnings, deadline)
+            conflicts.update(blocked)
         if branch.checkout != start["head"]:
             # Switching to a divergent branch can remove files that existed
             # only on the previous branch. Compare from the verified starting
@@ -1825,7 +1910,8 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
                 prefix, nested, unknown = incoming_prefix(topic_head, tip, local, verified)
                 unverified |= unknown
                 steps = import_steps(topic_head, tip, integrated, prefix, nested,
-                                     protected, initial, final, warnings, contents, deadline)
+                                     protected, initial, final, warnings, contents, deadline,
+                                     recorded.get((topic_head, tip)))
             for common, incoming, topic, merged, blocked in steps:
                 uncertain, removed, remaining = apply_import(
                     initial, common, incoming, topic, merged, blocked, contents, deadline, remaining,

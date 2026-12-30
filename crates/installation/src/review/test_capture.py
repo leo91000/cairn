@@ -1609,6 +1609,93 @@ class Capture(unittest.TestCase):
     def test_upstream_rename_and_mode_change_of_topic_edit_is_not_local(self):
         self.check_upstream_rename_of_topic_edit(executable=True)
 
+    def prepare_upstream_rename(self):
+        self.git("mv", "a.txt", "new.txt")
+        self.commit("Rename upstream")
+        self.git("switch", "-c", "topic", self.root)
+        self.write("a.txt", "a\nb\nfirst\n")
+        self.commit("Earlier work")
+
+    def test_upstream_rename_replays_two_existing_topic_edits(self):
+        self.prepare_upstream_rename()
+        self.write("a.txt", "a\nb\nsecond\n")
+        self.commit("More earlier work")
+        self.before()
+        self.git("rebase", "main")
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+
+    def test_upstream_rename_replays_an_edit_made_during_the_turn(self):
+        self.prepare_upstream_rename()
+        self.before()
+        self.write("a.txt", "a\nb\nsecond\n")
+        self.commit("Local edit")
+        self.git("rebase", "main")
+        view = self.after()
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+        self.assertEqual(["new.txt"], [f["path"] for f in view["files"]])
+        edit = view["files"][0]
+        self.assertEqual(("modified", 1, 1), (edit["kind"], edit["added"], edit["removed"]))
+        self.assertEqual(["first", "second"], [line["text"] for line in edit["lines"][-2:]])
+
+    def test_upstream_rename_conflicting_with_topic_delete_keeps_resolution(self):
+        self.prepare_upstream_rename()
+        self.git("rm", "a.txt")
+        self.commit("Topic deletion")
+        self.before()
+        self.git("rebase", "main", status=1)
+        pending = self.after("progress")
+        self.assertEqual(["new.txt"], [f["path"] for f in pending["files"]])
+        self.assertEqual("conflict", pending["files"][0]["kind"])
+        self.write("new.txt", "keep after resolution\n")
+        self.git("add", "new.txt")
+        self.git("rebase", "--continue")
+        view = self.after()
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertEqual(["new.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual("keep after resolution", view["files"][0]["lines"][0]["text"])
+
+    def prepare_edited_topic_rename(self, conflict=False):
+        self.write("a.txt", "incoming\nb\nc\n" if conflict else "incoming\na\nb\nc\n")
+        self.commit("Upstream insertion")
+        self.git("switch", "-c", "topic", self.root)
+        self.write("a.txt", "A\nb\nc\n" if conflict else "a\nb\nC\n")
+        self.commit("Earlier edit")
+        self.git("mv", "a.txt", "new.txt")
+        self.commit("Exact topic rename")
+        self.before()
+
+    def check_edited_topic_rename(self, *operation):
+        self.prepare_edited_topic_rename()
+        self.git(*operation, "main")
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual(["Unchanged upstream imports excluded."], clean["warnings"])
+        self.write("new.txt", "incoming\na\nb\nD\n")
+        edited = self.after()
+        self.assertEqual(["new.txt"], [f["path"] for f in edited["files"]])
+        edit = edited["files"][0]
+        self.assertEqual((1, 1), (edit["added"], edit["removed"]))
+        self.assertEqual(["C", "D"], [line["text"] for line in edit["lines"][-2:]])
+
+    def test_merge_follows_exact_topic_rename_after_edit(self):
+        self.check_edited_topic_rename("merge", "--no-edit")
+
+    def test_rebase_follows_exact_topic_rename_after_edit(self):
+        self.check_edited_topic_rename("rebase")
+
+    def test_exact_topic_rename_does_not_hide_earlier_rebase_conflict(self):
+        self.prepare_edited_topic_rename(conflict=True)
+        self.git("rebase", "main", status=1)
+        self.git("checkout", "--ours", "a.txt")
+        self.git("add", "a.txt")
+        self.git("rebase", "--continue")
+        view = self.after()
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertEqual(["new.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["A", "incoming"], [line["text"] for line in view["files"][0]["lines"][:2]])
+
     def check_upstream_edit_of_topic_rename(self, executable):
         self.write("a.txt", "upstream edit\n")
         self.commit("Upstream")
