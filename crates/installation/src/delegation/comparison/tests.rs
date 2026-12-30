@@ -673,6 +673,78 @@ async fn losing_any_public_scope_during_capture_prevents_publication() {
 }
 
 #[tokio::test]
+async fn both_mcp_chat_views_reflect_trial_eligibility_after_selection() {
+    let f = Fixture::new("local").await;
+    let pair = launch(&f).await;
+    let [first, second] = candidates(&pair);
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    finish(&f.s, &first, RunStatus::Succeeded, &report().to_string()).await;
+    public_grant(&f.s, None).await;
+    let agent =
+        f.s.store
+            .put_agent_fixture(json!({
+                "id": id(),
+                "access": { "installation": true },
+            }))
+            .await
+            .unwrap();
+    let bearer = bearer_for_agent(&f.s, text(&agent, "id"), "Inspect trials").await;
+
+    for chosen in [false, true] {
+        if chosen {
+            call(
+                &f.s,
+                "update_model_comparison",
+                json!({
+                    "chatId": pair["chatId"],
+                    "candidateId": first,
+                    "action": "choose",
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        for public in [true, false] {
+            let read_chat = async |name: &'static str, args: Value| {
+                if public {
+                    Box::pin(crate::mcp_server::operation(
+                        &f.s,
+                        ResumeContext::Public(vec!["read".into()], Some(DIGEST.into())),
+                        name,
+                        args,
+                    ))
+                    .await
+                    .unwrap()
+                } else {
+                    Box::pin(crate::installation_mcp::operation(
+                        &f.s, &bearer, name, args,
+                    ))
+                    .await
+                    .unwrap()
+                }
+            };
+            let page = read_chat("list_chats", json!({})).await;
+            for child in [&first, &second] {
+                let item = page["chats"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|chat| text(chat, "id") == child)
+                    .unwrap();
+                let detail = read_chat("get_chat", json!({"chatId": child})).await;
+                let expected = if chosen && child == &first {
+                    Value::Null
+                } else {
+                    true.into()
+                };
+                assert_eq!(item["isComparisonTrial"], expected);
+                assert_eq!(detail["chat"]["isComparisonTrial"], expected);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn tools_share_the_same_result_and_recheck_grants() {
     let f = Fixture::new("local").await;
     let mut args = request(&f).await;
