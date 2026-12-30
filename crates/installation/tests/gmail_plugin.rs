@@ -1493,27 +1493,36 @@ async fn pubsub_and_reconciliation_share_the_saved_mailbox_history_cursor() {
             { "id": "18446744073709551615", "messagesAdded": [{ "message": { "id": "m-spam", "threadId": "t2", "labelIds": ["SPAM"] } }] },
         ],
     });
-    signal(&f, &account, &mut session, "provider-webhook").await;
-    let read_due = |id: String| async {
-        f.s.store
-            .read(move |db| {
-                Ok(db
-                    .plugin_timers(&id, i64::MAX)?
-                    .into_iter()
-                    .find(|timer| timer.name == "read-history")
-                    .unwrap()
-                    .id)
-            })
+
+    // Each webhook also pumps due timers. Hold the renewal's one-second read until
+    // tick() so both pushes arrive before it, even on a slow host. Leave the
+    // plugin's saved deadline intact so it still decides whether to reschedule.
+    let history_reads = || async {
+        common::plugin_timers(&f.s.store)
             .await
             .unwrap()
+            .into_iter()
+            .filter(|timer| timer["connectionId"] == account.id && timer["name"] == "read-history")
+            .collect::<Vec<_>>()
     };
-    let pending = read_due(account.id.clone()).await;
+    let [mut pending]: [Value; 1] = history_reads()
+        .await
+        .try_into()
+        .expect("watch renewal schedules one history read");
+    pending["at"] = json!(now() + 86_400_000);
+    common::put_plugin_timer(&f.s.store, pending.clone())
+        .await
+        .unwrap();
+
+    signal(&f, &account, &mut session, "provider-webhook").await;
     signal(&f, &account, &mut session, "provider-webhook").await;
     assert_eq!(
-        read_due(account.id.clone()).await,
-        pending,
+        history_reads().await,
+        [pending],
         "a later push cannot defer an already scheduled history read"
     );
+    assert!(history_calls(&f).is_empty());
+
     // A full queue refuses the first change: nothing is lost, the same history is read again.
     let (instance, revision, digest) = (
         account.id.clone(),
