@@ -233,6 +233,27 @@ fn enabled(db: &Db<'_>, agent_id: &str, project_id: &str) -> Result<(Value, Proj
     Ok((agent, project))
 }
 
+fn require_candidate_access(
+    db: &Db<'_>,
+    parent: &Conversation,
+    record: &Record,
+    run: &Value,
+) -> Result<()> {
+    let (agent, _) = enabled(db, &parent.agent_id, &record.input.project_id.to_string())?;
+    // A preparation failure may have left only the original queued message.
+    if Provider::of_agent(&agent)? == Provider::Acp
+        || crate::execution::Sandbox::is_read_only(&policy(&agent)["sandbox"])
+    {
+        return Err(Error::conflict(
+            "This agent can no longer run a comparison.",
+        ));
+    }
+    if !run.is_null() {
+        chats::require_workspace_access(run, &agent)?;
+    }
+    Ok(())
+}
+
 fn message(candidate: &ComparisonCandidate, task: &str) -> Result<Value> {
     if candidate.provider.is_empty() || candidate.model.trim().is_empty() {
         return Err(Error::bad(
@@ -750,6 +771,7 @@ fn result(
             _ => pending,
         };
     out.can_choose = record.chosen.is_none()
+        && !run.is_null()
         && !pending
         && !chat.environment_expired
         && matches!(state, "complete" | "invalid" | "missing" | "blocked")
@@ -757,25 +779,23 @@ fn result(
             .0
             .prepare_cached("SELECT 1 FROM conversation_checkpoints WHERE chat_id=?")?
             .exists([id])?;
+    if (out.can_retry || out.can_choose)
+        && let Err(error) = require_candidate_access(db, parent, record, &run)
+    {
+        if !matches!(error.status, 403 | 404 | 409) {
+            return Err(error);
+        }
+        out.can_choose = false;
+        out.can_retry = false;
+    }
     Ok(out)
 }
 
 fn view(db: &Db<'_>, id: &str) -> Result<ModelComparison> {
     let (parent, record) = load(db, id)?;
-    let mut candidates = (0..2)
+    let candidates = (0..2)
         .map(|i| result(db, &parent, &record, i))
         .collect::<Result<Vec<_>>>()?;
-    if candidates.iter().any(|c| c.can_choose || c.can_retry)
-        && let Err(error) = enabled(db, &parent.agent_id, &record.input.project_id.to_string())
-    {
-        if !matches!(error.status, 403 | 404) {
-            return Err(error);
-        }
-        for candidate in &mut candidates {
-            candidate.can_choose = false;
-            candidate.can_retry = false;
-        }
-    }
     let active = candidates.iter().any(|trial| {
         matches!(
             trial.state.as_str(),
@@ -1022,7 +1042,12 @@ async fn update(
     let source = origin.clone();
     let authority = authority.with_guard(move |db| {
         let (parent, record, _) = candidate(db, &root, &child)?;
-        enabled(db, &parent.agent_id, &record.input.project_id.to_string())?;
+        require_candidate_access(
+            db,
+            &parent,
+            &record,
+            &db.run(&child)?.unwrap_or(Value::Null),
+        )?;
         native::chat_grant(
             db,
             &required(db.conversation_boundary(&child)?, "Candidate not found")?,
@@ -1047,10 +1072,6 @@ async fn update(
                             "Choose a finished candidate with a retained workspace.",
                         ));
                     }
-                    let (agent, _) =
-                        enabled(db, &parent.agent_id, &record.input.project_id.to_string())?;
-                    let run = required(db.run(&id)?, "Candidate run not found")?;
-                    chats::require_workspace_access(&run, &agent)?;
                     native::authorize_chat_in(db, &id, &origin)?;
                     selected.can_choose = false;
                     db.set(&result_key(&id), &serde_json::to_value(selected)?, None)?;

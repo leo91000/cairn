@@ -994,13 +994,21 @@ async fn choosing_requires_a_current_node_grant_and_an_existing_project() {
 }
 
 #[tokio::test]
-async fn choosing_after_a_workspace_grant_reduction_keeps_both_candidates() {
+async fn choosing_or_retrying_after_a_workspace_grant_reduction_keeps_both_candidates() {
     let f = Fixture::new("local").await;
     let started = launch(&f).await;
-    let [a, _] = candidates(&started);
+    let [a, b] = candidates(&started);
     let parent = &started["chatId"];
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     finish(&f.s, &a, RunStatus::Succeeded, &report().to_string()).await;
+    finish(&f.s, &b, RunStatus::Failed, "").await;
+    let run = f.s.store.run(&b).await.unwrap();
+    let trial = f.s.store.kv(&trial_key(&b)).await.unwrap();
+    let mut expected = read(&f.s, parent).await;
+    assert_eq!(expected["candidates"][0]["canChoose"], true);
+    assert_eq!(expected["candidates"][1]["canRetry"], true);
+    expected["candidates"][0]["canChoose"] = false.into();
+    expected["candidates"][1]["canRetry"] = false.into();
     let mut restricted = f.agent.clone();
     restricted["access"]["sandbox"] = "read-only".into();
     restricted["revision"] = id().into();
@@ -1017,7 +1025,22 @@ async fn choosing_after_a_workspace_grant_reduction_keeps_both_candidates() {
     .await
     .unwrap_err();
     assert_eq!(error.status, 409);
-    assert!(read(&f.s, parent).await["selectedId"].is_null());
+    let retry = call(
+        &f.s,
+        "update_model_comparison",
+        json!({
+            "action": "retry",
+            "chatId": parent,
+            "candidateId": b,
+            "requestId": id(),
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(retry.status, 409);
+    assert_eq!(f.s.store.run(&b).await.unwrap(), run);
+    assert_eq!(f.s.store.kv(&trial_key(&b)).await.unwrap(), trial);
+    assert_eq!(read(&f.s, parent).await, expected);
 }
 
 #[tokio::test]
