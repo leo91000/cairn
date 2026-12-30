@@ -102,6 +102,10 @@ async function action(t, {
   fixtureStartupDelayMs = 0,
   cancel,
 } = {}) {
+  // Keep the final cancellation independent of incidental rolling uploads.
+  // The periodic cancellation and expiry cases exercise those explicitly.
+  const cancelFinal = cancel === 'finished'
+  const firstCheckpointMs = sampleWorkMs || cancelFinal ? 30000 : 30
   const root = actionScratch()
   onTestFinished(() => rmSync(root, { recursive: true, force: true }))
   for (const name of ['proof', 'publication', 'remote', 'staging'])
@@ -238,7 +242,7 @@ async function action(t, {
         };
         fs.writeFileSync(${JSON.stringify(path.join(root, 'action-started'))},'ready');
         return runBackendAction({log:${JSON.stringify(log)},output:${JSON.stringify(path.join(root, 'proof'))},command:'python3',args:['-c',${JSON.stringify(workload)}],env,
-          receipt:{clock:{jobId:123,startedAt},qualificationClaim:false},publish,firstCheckpointMs:${sampleWorkMs ? 30000 : 30},checkpointMs:40,
+          receipt:{clock:{jobId:123,startedAt},qualificationClaim:false},publish,firstCheckpointMs:${firstCheckpointMs},checkpointMs:40,
           // Keep both real local-I/O waits inside the outer exit bound,
           // alongside the fixture's shortened guard and publisher waits.
           localCloseMs:${blockedTraceClose ? 100 : 'undefined'},
@@ -248,9 +252,9 @@ async function action(t, {
           // the public-pipe matrix qualifies exit without continuous host scans.
           observeOptions:{sampleMs:${sampleWorkMs ? 20 : 'undefined'},graceMs:30,inventoryLimit:${incomplete ? 1 : 4096}}});
       };
-      // Admit the startup uploader before spending the sampled guard's 600 ms.
-      // Publication itself and helper startup still use the real job clock.
-      const result=await (${timeout && !!sampleWorkMs}?withUploader(run):run());
+      // Admit the startup uploader before the sampled guard's 600 ms or
+      // the final cancellation setup. Publication still uses the real clock.
+      const result=await (${cancelFinal || (timeout && !!sampleWorkMs)}?withUploader(run):run());
       fs.writeFileSync(${JSON.stringify(path.join(root, 'returned.json'))},JSON.stringify(result));
       fs.writeFileSync(${JSON.stringify(path.join(root, 'checkpoint-delivery.json'))},JSON.stringify(checkpointDelivery));
       return ${numericRetirementControl ? '125' : 'result'};
@@ -292,19 +296,11 @@ async function action(t, {
     }
   }
 
-  try {
-    let phase = 'action-started'
-    if (cancel)
-      phase = 'hanging'
-    else if (blockedTraceClose)
-      phase = 'close-go'
-    else if (sampleWorkMs)
-      phase = 'sample-started'
-
+  async function waitForPhase(phase, since) {
     // Each marker is written once. Anchor the deadline to publication so late
     // polling cannot give the child extra time to exit.
     const marker = path.join(root, phase)
-    const setupDeadline = started + fixtureSetupMs
+    const setupDeadline = since + fixtureSetupMs
     let phaseAt = statSync(marker, { throwIfNoEntry: false })?.mtimeMs
     while (phaseAt === undefined && Date.now() < setupDeadline && child.exitCode === null && child.signalCode === null) {
       await delay(10)
@@ -326,7 +322,22 @@ async function action(t, {
     }
 
     assert.ok(phaseAt !== undefined && phaseAt <= setupDeadline, `fixture did not reach ${phase} within ${fixtureSetupMs} ms`)
+    return phaseAt
+  }
 
+  try {
+    let phase = 'action-started'
+    if (cancel)
+      phase = 'hanging'
+    else if (blockedTraceClose)
+      phase = 'close-go'
+    else if (sampleWorkMs)
+      phase = 'sample-started'
+
+    // A cold worker and initial uploader can use their own setup window.
+    // Charge final staging from actual admission, never from a late poll.
+    const since = cancelFinal ? await waitForPhase('action-started', started) : started
+    const phaseAt = await waitForPhase(phase, since)
     const exitBound = numericRetirementControl ? numericControlMs : autonomousExitMs
     let exitDeadline = phaseAt + exitBound
     if (cancel && identity(child.pid)?.start === pinned?.start) {
@@ -572,6 +583,9 @@ it('does not treat an interrupted local upload as a committed receipt', async (t
     code: 0,
     cancel: 'finished',
     receiptMode: 'interrupted',
+    // Worker startup, two admissions and two writes exceed a single 5 s window.
+    fixtureStartupDelayMs: 1800,
+    uploaderStartupDelayMs: 1300,
     // Exceed the expiry controls’ short upload clock before cancelling the staged final upload.
     uploaderWorkDelayMs: 400,
   })
