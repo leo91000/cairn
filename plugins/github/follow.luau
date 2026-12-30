@@ -403,6 +403,15 @@ local function read(input: any, name: string, instance: string?, readChecks: any
             end
         end
     end
+    -- A waiting snapshot can also disprove an earlier named pass, even
+    -- when the aggregate is still failing. Bound both paths identically.
+    -- Keep event identities ahead of display detail under the host's 64 KiB limit.
+    while result.checkDetails and #result.checkDetails > 0 and #cairn.json.encode(result) > 64000 do
+        result.checksTruncated = true
+        for _ = 1, math.min(10, #result.checkDetails) do
+            table.remove(result.checkDetails)
+        end
+    end
     if watch and #result.triggered == 0 and result.state ~= "closed" then
         local details = { name }
         if pull then
@@ -411,19 +420,11 @@ local function read(input: any, name: string, instance: string?, readChecks: any
                 table.insert(details, "Checks unavailable")
             end
         end
-        result.checkDetails = nil
         return {
             state = "waiting",
             snapshot = result,
             display = { title = "Following " .. label, short = label, details = cairn.array(details) },
         }
-    end
-    -- Keep event identities ahead of display detail under the host's 64 KiB limit.
-    while result.checkDetails and #result.checkDetails > 0 and #cairn.json.encode(result) > 64000 do
-        result.checksTruncated = true
-        for _ = 1, math.min(10, #result.checkDetails) do
-            table.remove(result.checkDetails)
-        end
     end
     result.display = {
         tone = if #result.blocking > 0 then "warning" else "neutral",

@@ -3226,3 +3226,81 @@ async fn rejected_registrations_preserve_an_unchanged_snapshot_but_withdraw_a_re
         }
     }
 }
+
+#[tokio::test]
+async fn rejected_registrations_compare_named_outcomes_when_the_aggregate_is_unchanged() {
+    fn with_outcome(outcome: &str) -> Value {
+        let mut a = pr_checks::check("A", "COMPLETED", Some("FAILURE"), true);
+        let mut b = pr_checks::check("B", "COMPLETED", Some(outcome), true);
+        a["id"] = "run-a".into();
+        b["id"] = format!("run-b-{outcome}").into();
+        let mut node = pr_checks::follow_pr();
+        let pr = pr_checks::pr(&[a, b], &["A", "B"]);
+        node["baseRef"] = pr["baseRef"].clone();
+        node["commits"] = pr["commits"].clone();
+        node
+    }
+
+    for checks_only in [false, true] {
+        let f = Fixture::new().await;
+        let task = f.target().await;
+        f.github.state(&json!({"pr": with_outcome("SUCCESS")}));
+        let mut read = json!({
+            "type": "github_follow",
+            "kind": "pull",
+            "projectId": f.project,
+            "number": 7,
+        });
+        let snapshot = f.schedule(read.clone()).await;
+        let first = if checks_only {
+            json!({
+                "type": "github_pr_checks",
+                "projectId": f.project,
+                "prNumber": 7,
+                "headSha": SHA,
+            })
+        } else {
+            read.clone()
+        };
+        let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+        let group = f.group("all", vec![first, finished]).await.unwrap();
+        let prior = &group["wakeup"]["members"][0]["observation"];
+        let details = if checks_only {
+            "checks"
+        } else {
+            "checkDetails"
+        };
+        assert_eq!(prior["pluginResult"][details][1]["state"], "success");
+
+        read["events"] = json!(["merged"]);
+        read["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+        read["headSha"] = SHA.into();
+        for outcome in ["SUCCESS", "FAILURE"] {
+            f.github.state(&json!({"pr": with_outcome(outcome)}));
+            assert_eq!(
+                f.group("all", vec![read.clone(), f.github_condition()])
+                    .await
+                    .unwrap_err(),
+                502
+            );
+            let detail = f.s.chat_detail(&f.chat).await.unwrap();
+            let held = &detail["wakeup"]["members"][0]["observation"];
+            if outcome == "SUCCESS" {
+                assert_eq!(
+                    held["pluginResult"][details][1]["state"], "success",
+                    "{held}"
+                );
+            } else {
+                assert_eq!(held["state"], "unavailable", "{held}");
+                assert!(held["pluginResult"][details].is_null());
+            }
+        }
+        f.finish().await;
+        f.set_status(&task, "succeeded").await;
+        wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let result = &ready["wakeup"]["observation"]["members"][0]["result"];
+        assert_eq!(result["state"], "unavailable");
+        assert!(result["pluginResult"][details].is_null());
+    }
+}
