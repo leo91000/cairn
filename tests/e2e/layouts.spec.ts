@@ -46,7 +46,6 @@ async function screenshotLayout(page: Page, testInfo: TestInfo, name: string, co
 
 async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: TestInfo, colorScheme: 'light' | 'dark' = 'light') {
   await page.emulateMedia({ colorScheme })
-  test.setTimeout(180000)
   const errors: string[] = []
   page.on('pageerror', error => errors.push(error.message))
   await authenticateWorkspace(page, '/')
@@ -145,7 +144,8 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     ['mcps', '/mcps', '.page-heading'],
     ['conversation', `/chats/${chat.id}`, '.chat-header'],
   ]
-  for (const viewport of [...(colorScheme === 'dark' ? [{ width: 1440, height: 1000 }] : []), { width: 320, height: 568 }, { width: 390, height: 664 }, { width: 430, height: 932 }, { width: 844, height: 390 }]) {
+
+  async function checkViewport(viewport: { width: number, height: number }) {
     await page.setViewportSize(viewport)
     for (const [name, url, ready] of screens) {
       await navigate(url)
@@ -346,73 +346,94 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await expect(page.getByRole('dialog')).toHaveCount(0)
   }
 
-  await page.setViewportSize({ width: 390, height: 664 })
-  // The floating dock stays reachable at every phone height and hides while reading.
-  const dock = page.getByRole('navigation', { name: 'Quick navigation' })
-  await navigate('/')
-  for (const height of [360, 568, 844]) {
-    await page.setViewportSize({ width: 390, height })
+  const viewports = [
+    { width: 320, height: 568 },
+    { width: 390, height: 664 },
+    { width: 430, height: 932 },
+    { width: 844, height: 390 },
+  ]
+  if (colorScheme === 'dark')
+    viewports.unshift({ width: 1440, height: 1000 })
+
+  // Keep the same document across resizes. Bound each full layout pass separately
+  // so earlier captures cannot consume the time needed by later viewports.
+  const viewportTimeout = 120_000
+  const phoneTimeout = 30_000
+  test.setTimeout(testInfo.timeout + viewports.length * viewportTimeout + phoneTimeout)
+
+  for (const viewport of viewports)
+    await test.step(`Layout at ${viewport.width} × ${viewport.height}`, () => checkViewport(viewport), { timeout: viewportTimeout })
+
+  await test.step('Phone dock and command outcomes', async () => {
+    await page.setViewportSize({ width: 390, height: 664 })
+    // The floating dock stays reachable at every phone height and hides while reading.
+    const dock = page.getByRole('navigation', { name: 'Quick navigation' })
+    await navigate('/')
+    for (const height of [360, 568, 844]) {
+      await page.setViewportSize({ width: 390, height })
+      await expect(dock).toBeInViewport()
+      await expect(dock.getByRole('link', { name: 'New conversation' })).toBeInViewport()
+      await screenshot(`dock-${height}`)
+    }
+
+    await dock.getByRole('link', { name: 'Settings', exact: true }).click()
+    const sections = page.getByRole('navigation', { name: 'Settings sections' })
+    await sections.getByRole('link', { name: 'Sensitive zone' }).scrollIntoViewIfNeeded()
+    await expect(sections.getByRole('link', { name: 'Sensitive zone' })).toBeInViewport()
     await expect(dock).toBeInViewport()
-    await expect(dock.getByRole('link', { name: 'New conversation' })).toBeInViewport()
-    await screenshot(`dock-${height}`)
-  }
+    await dock.getByRole('link', { name: 'Rules', exact: true }).focus()
+    await page.keyboard.press('Enter')
+    await expect(dock.getByRole('link', { name: 'Rules', exact: true })).toHaveAttribute('aria-current', 'page')
+    await expect(page.getByRole('region', { name: 'Rule list' })).toBeVisible()
 
-  await dock.getByRole('link', { name: 'Settings', exact: true }).click()
-  const sections = page.getByRole('navigation', { name: 'Settings sections' })
-  await sections.getByRole('link', { name: 'Sensitive zone' }).scrollIntoViewIfNeeded()
-  await expect(sections.getByRole('link', { name: 'Sensitive zone' })).toBeInViewport()
-  await expect(dock).toBeInViewport()
-  await dock.getByRole('link', { name: 'Rules', exact: true }).focus()
-  await page.keyboard.press('Enter')
-  await expect(dock.getByRole('link', { name: 'Rules', exact: true })).toHaveAttribute('aria-current', 'page')
-  await expect(page.getByRole('region', { name: 'Rule list' })).toBeVisible()
+    const outcomeChat = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.store.put('chats', { id: outcomeChat.id, title: 'Command outcomes' })
+    workspace.service.chatRun(outcomeChat.id, 'Command outcomes')
+    const sheet = page.getByTestId('agent-step-sheet')
 
-  const outcomeChat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.store.put('chats', { id: outcomeChat.id, title: 'Command outcomes' })
-  workspace.service.chatRun(outcomeChat.id, 'Command outcomes')
-  const sheet = page.getByTestId('agent-step-sheet')
+    async function openStep(text: string) {
+      await expect(page.getByTestId('agent-actions').first()).toBeVisible()
+      const collapsed = page.getByTestId('agent-actions').locator(':scope > button[aria-expanded="false"]')
+      while (await collapsed.count())
+        await collapsed.first().click()
+      await page.getByTestId('agent-step').filter({ hasText: text }).first().click()
+      await expect(sheet).toBeVisible()
+    }
 
-  async function openStep(text: string) {
-    await expect(page.getByTestId('agent-actions').first()).toBeVisible()
-    const collapsed = page.getByTestId('agent-actions').locator(':scope > button[aria-expanded="false"]')
-    while (await collapsed.count())
-      await collapsed.first().click()
-    await page.getByTestId('agent-step').filter({ hasText: text }).first().click()
-    await expect(sheet).toBeVisible()
-  }
-
-  workspace.service.store.seedEvents(outcomeChat.id, [
-    {
-      type: 'error',
-      text: '',
-      payload: { message: 'WebSocket connection failed: 503 Service Unavailable' },
-    },
-    ...['rg needle src', 'diff before after', 'pnpm test'].map(command => ({
-      type: 'item.completed',
-      text: '',
-      payload: {
-        item: {
-          type: 'command_execution',
-          command,
-          exit_code: 1,
-          status: 'failed',
-        },
+    workspace.service.store.seedEvents(outcomeChat.id, [
+      {
+        type: 'error',
+        text: '',
+        payload: { message: 'WebSocket connection failed: 503 Service Unavailable' },
       },
-    })),
-    { type: 'turn.completed', text: '', payload: {} },
-  ])
-  await navigate(`/chats/${outcomeChat.id}`)
-  // Expected outcomes and a recovered connection are not failures: only the test run counts.
-  await expect(page.getByTestId('agent-actions')).toContainText('1 failure')
-  for (const [step, label] of [['rg needle src', 'No matches'], ['diff before after', 'Differences found']]) {
-    await openStep(step)
-    await expect(sheet).toContainText(`${label} · step`)
-    await expect(sheet.locator('.operation-card')).toHaveAttribute('data-status', 'info')
-    await page.keyboard.press('Escape')
-  }
+      ...['rg needle src', 'diff before after', 'pnpm test'].map(command => ({
+        type: 'item.completed',
+        text: '',
+        payload: {
+          item: {
+            type: 'command_execution',
+            command,
+            exit_code: 1,
+            status: 'failed',
+          },
+        },
+      })),
+      { type: 'turn.completed', text: '', payload: {} },
+    ])
+    await navigate(`/chats/${outcomeChat.id}`)
+    // Expected outcomes and a recovered connection are not failures: only the test run counts.
+    await expect(page.getByTestId('agent-actions')).toContainText('1 failure')
+    for (const [step, label] of [['rg needle src', 'No matches'], ['diff before after', 'Differences found']]) {
+      await openStep(step)
+      await expect(sheet).toContainText(`${label} · step`)
+      await expect(sheet.locator('.operation-card')).toHaveAttribute('data-status', 'info')
+      await page.keyboard.press('Escape')
+    }
 
-  await expect(page.getByTestId('agent-step').filter({ hasText: 'Exit 1' })).toHaveCount(1)
-  await screenshot('command-outcomes')
+    await expect(page.getByTestId('agent-step').filter({ hasText: 'Exit 1' })).toHaveCount(1)
+    await screenshot('command-outcomes')
+  }, { timeout: phoneTimeout })
+
   expect(errors).toEqual([])
 }
 
