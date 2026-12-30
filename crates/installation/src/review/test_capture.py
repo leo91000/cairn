@@ -1629,22 +1629,26 @@ class Capture(unittest.TestCase):
     def test_upstream_rename_and_mode_change_of_topic_edit_is_not_local(self):
         self.check_upstream_rename_of_topic_edit(executable=True)
 
-    def prepare_edited_upstream_move(self, conflict=False):
+    def prepare_edited_upstream_move(self, conflict=False, chain=False):
         middle = "b\nc\nd\ne\nf\ng\nh\ni\n"
         self.write("a.txt", "a\n" + middle + "j\n")
         base = self.commit("Extend file")
-        self.git("mv", "a.txt", "new.txt")
+        destination = "temp.txt" if chain else "new.txt"
+        self.git("mv", "a.txt", destination)
         self.commit("Move upstream")
-        self.write("new.txt", "incoming\n" + middle + "j\n")
+        self.write(destination, "incoming\n" + middle + "j\n")
         self.commit("Edit upstream")
+        if chain:
+            self.git("mv", "temp.txt", "new.txt")
+            self.commit("Move again")
         self.git("switch", "-c", "topic", base)
         self.write("a.txt", ("topic\n" if conflict else "a\n") + middle + "first\n")
         self.commit("Earlier work")
         self.before()
         return middle
 
-    def check_edited_upstream_move(self, *command):
-        middle = self.prepare_edited_upstream_move()
+    def check_edited_upstream_move(self, *command, chain=False):
+        middle = self.prepare_edited_upstream_move(chain=chain)
         self.git(*command, "main")
         clean = self.after("progress")
         self.assertEqual([], clean["files"])
@@ -1665,6 +1669,12 @@ class Capture(unittest.TestCase):
 
     def test_rebase_edited_upstream_move(self):
         self.check_edited_upstream_move("rebase")
+
+    def test_merge_edited_upstream_move_chain(self):
+        self.check_edited_upstream_move("merge", "--no-edit", chain=True)
+
+    def test_rebase_edited_upstream_move_chain(self):
+        self.check_edited_upstream_move("rebase", chain=True)
 
     def test_rebase_edits_during_turn_over_edited_upstream_move(self):
         middle = self.prepare_edited_upstream_move()

@@ -1757,6 +1757,37 @@ def check_merge(ours, ancestor, theirs, actual, contents, deadline):
         raise Unavailable
 
 
+def join_moves(edits, candidates):
+    # Work backwards from surviving destinations. Intermediate names must
+    # be introduced and removed by exact moves, with only edits in between.
+    # Reject the entire chain on a reused path or a missing link.
+    moves = {}
+    for destination in candidates:
+        right = edits.get(destination)
+        if not right or right[0][0] or not all(old and new for old, new in right[1:]):
+            continue
+        chain = [destination]
+        while chain[-1] in candidates:
+            source = candidates[chain[-1]]
+            left = edits.get(source)
+            if (not left or left[-1][1] or source in chain
+                    or not all(old and new for old, new in left[1:-1])):
+                break
+            if not left[0][0]:
+                chain.append(source)
+                continue
+            moves[destination] = source
+            for name in reversed(chain):
+                previous, _ = left.pop()
+                following = edits.pop(name)
+                renamed = following[0][1]
+                if previous != renamed:
+                    left.append((previous, renamed))
+                left.extend(following[1:])
+            break
+    return moves
+
+
 def topic_patches(topic, target, warnings, deadline):
     records = git("rev-list", "--topo-order", "--no-merges", "--parents", "--max-count=129",
                   topic, "^" + target, "--").decode().splitlines()
@@ -1789,21 +1820,7 @@ def topic_patches(topic, target, warnings, deadline):
 
     moves = {}
     if candidates and commits[-1][1:] == [merge_base(topic, target)]:
-        for destination, source in candidates.items():
-            # Require one unique move with no path reuse. Join the edit
-            # histories so the move does not look like a conflicting delete.
-            left, right = edits[source], edits[destination]
-            if (left[-1][1] or right[0][0] or not all(old and new for old, new in left[:-1])
-                    or not all(old and new for old, new in right[1:])):
-                continue
-            moves[destination] = source
-        for destination, source in moves.items():
-            previous, _ = edits[source].pop()
-            following = edits.pop(destination)
-            renamed = following[0][1]
-            if previous != renamed:
-                edits[source].append((previous, renamed))
-            edits[source].extend(following[1:])
+        moves = join_moves(edits, candidates)
     return edits, moves
 
 
