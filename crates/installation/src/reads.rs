@@ -432,7 +432,13 @@ pub(crate) async fn snooze(
                     .max(failure_at)
                     .unwrap_or(conversation.updated_at)
                     .max(conversation.last_activity_at.unwrap_or(0));
-                if snooze.finished_at >= activity_at
+                // A reminder can fire without advancing the conversation clock,
+                // for example when a queued execution regains quota. Compare
+                // the same due reminder exposed as readAt, inside this write.
+                let due = db
+                    .snoozed_until(&account, &chat, activity_at, true)?
+                    .filter(|until| *until <= now());
+                if snooze.finished_at >= activity_at.max(due.unwrap_or_default())
                     && db.set_snooze(&account, &chat, Some(snooze))?
                 {
                     return Ok(Some(snooze.until));

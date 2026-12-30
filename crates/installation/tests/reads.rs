@@ -2154,10 +2154,34 @@ async fn conditional_snoozes_follow_transitions_even_when_the_reader_is_offline(
     schedule("quota").await;
     change(json!({ "accountWaitReason": "Usage exhausted. Retrying shortly." })).await;
     assert_eq!(current().await["unread"], false);
-    change(json!({ "status": "running", "accountWaitReason": null })).await;
+    let waiting = current().await;
+    change(json!({ "accountWaitReason": null })).await;
     let returned = current().await;
     assert_eq!(returned["unread"], true, "{returned}");
     assert!(returned["snoozeTrigger"].is_null());
+    assert_eq!(returned["updatedAt"], waiting["updatedAt"]);
+    assert_eq!(returned["readAt"], returned["snoozedUntil"]);
+    assert!(returned["readAt"].as_i64().unwrap() > waiting["readAt"].as_i64().unwrap());
+
+    let delayed = json!({
+        "kind": "snooze",
+        "finishedAt": waiting["readAt"],
+        "until": now() + 60_000,
+    });
+    let (status, response) = app.snooze(&app.owner, chat_id, delayed).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert!(response["snoozedUntil"].is_null());
+    let mut reschedule = action("attention");
+    reschedule["finishedAt"] = waiting["readAt"].clone();
+    assert_eq!(
+        app.snooze(&app.owner, chat_id, reschedule.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(current().await["unread"], true);
+    reschedule["finishedAt"] = returned["readAt"].clone();
+    let (status, response) = app.snooze(&app.owner, chat_id, reschedule).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(current().await["snoozeTrigger"], "attention");
     let member = app.get(&app.member, "/api/chats").await;
     assert!(find(&member, "id", chat_id)["snoozedUntil"].is_null());
 }
