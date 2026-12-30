@@ -744,39 +744,54 @@ test('opening code review stops dictation and keeps the transcript out of feedba
   expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
 })
 
-test('a private fill review stops the microphone and never receives the transcript', async ({ page, workspace }) => {
-  await useRelayForHttpMocks(page)
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  await mockSpeech(page)
-  const request = {
-    requestId: randomUUID(),
-    status: 'pending',
-    origin: 'https://signin.example.test',
-    selector: '#password',
-    expiresAt: Date.now() + 600000,
-  }
-  await page.route('**/secret-requests', route => route.fulfill({
-    json: { agentId: '00000000-0000-4000-8000-000000000001', requests: [request] },
-  }))
-  await page.route('**/secret-references', route => route.fulfill({ json: { accounts: [], profiles: [] } }))
-  await signIn(page, `/chats/${chat.id}`)
-  const message = page.getByRole('textbox', { name: 'Message', exact: true })
-  await message.fill('Draft')
-  const dialog = await openDictation(page)
-  await dialog.getByRole('button', { name: 'Dictate on this device' }).click()
-  await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
-  await page.getByRole('button', { name: 'Review fill' }).click()
-  const consent = page.getByRole('dialog', { name: 'Private 1Password request' })
-  await expect(consent).toContainText(request.selector)
-  await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
-  await page.evaluate(() => window.dispatchEvent(new Event('deliver-transcript')))
-  await expect(consent).not.toContainText('carne et a c p')
-  await consent.getByRole('button', { name: 'Close dialog' }).click()
-  await expect(message).toHaveValue('Draft')
-  await page.getByRole('button', { name: 'Review', exact: true }).click()
-  await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
-  expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
-})
+for (const destination of ['local', 'node']) {
+  test(`a private fill review stops the microphone during ${destination} dictation and keeps the draft separate`, async ({ page, workspace }) => {
+    await useRelayForHttpMocks(page)
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    await mockSpeech(page)
+    const node = destination === 'node'
+    const actions: string[] = []
+    await page.route('**/dictation', (route) => {
+      actions.push(route.request().postDataJSON().action)
+      return route.fulfill({ json: { nodes: [{ id: 'fixture', name: 'Studio' }] } })
+    })
+    const request = {
+      requestId: randomUUID(),
+      status: 'pending',
+      origin: 'https://signin.example.test',
+      selector: '#password',
+      expiresAt: Date.now() + 600000,
+    }
+    await page.route('**/secret-requests', route => route.fulfill({
+      json: { agentId: '00000000-0000-4000-8000-000000000001', requests: [request] },
+    }))
+    await page.route('**/secret-references', route => route.fulfill({ json: { accounts: [], profiles: [] } }))
+    await signIn(page, `/chats/${chat.id}`)
+    const message = page.getByRole('textbox', { name: 'Message', exact: true })
+    await message.fill('Draft')
+    const dialog = await openDictation(page)
+    await dialog.getByRole('button', { name: node ? 'Record for Studio fixture' : 'Dictate on this device' }).click()
+    await expect(page.getByRole('button', { name: 'Stop dictation' })).toBeVisible()
+    await page.getByRole('button', { name: 'Review fill' }).click()
+    const consent = page.getByRole('dialog', { name: 'Private 1Password request' })
+    await expect(consent).toContainText(request.selector)
+    await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
+    await page.evaluate(event => window.dispatchEvent(new Event(event)), node ? 'deliver-audio' : 'deliver-transcript')
+    await expect(consent).not.toContainText('carne et a c p')
+    await consent.getByRole('button', { name: 'Close dialog' }).click()
+    await expect(message).toHaveValue('Draft')
+    if (node) {
+      await expect(page.getByRole('button', { name: 'Confirm destination' })).toBeVisible()
+      expect(actions).toEqual(['status'])
+    }
+    else {
+      await page.getByRole('button', { name: 'Review', exact: true }).click()
+      await expect(dialog.getByLabel('Reviewed transcript')).toHaveValue('carne et a c p')
+    }
+
+    expect(workspace.service.store.chatMessages(chat.id)).toHaveLength(0)
+  })
+}
 
 test('the mobile questionnaire stops the microphone and leaves its answer blank', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -845,8 +860,10 @@ test('node dictation requires a second confirmation and cancels in-flight audio 
     const dialog = await openDictation(page)
     await dialog.getByRole('button', { name: 'Record for Studio fixture' }).click()
     await page.getByRole('button', { name: 'Stop dictation' }).click()
+    // A suspended worklet must not keep recording while the UI processes the clip.
+    expect(await page.locator('html').getAttribute('data-mic-closed')).toBe('true')
+    await page.evaluate(() => window.dispatchEvent(new Event('deliver-audio')))
     await page.getByRole('button', { name: 'Confirm destination' }).click()
-    await expect(page.locator('html')).toHaveAttribute('data-mic-closed', 'true')
     expect(records.map(body => body.action)).toEqual(['status'])
     await expect(dialog.getByText('fixture', { exact: true })).toBeVisible()
     await dialog.getByRole('button', { name: 'Send audio to Studio' }).click()

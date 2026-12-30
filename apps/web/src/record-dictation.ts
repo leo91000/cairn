@@ -4,8 +4,13 @@ import microphoneUrl from './microphone.js?url&no-inline'
 export async function recordForNode({ signal, listening }: Capture) {
   const context = new AudioContext({ sampleRate: 16000 })
   let stream: MediaStream | undefined
-  const close = () => {
+  const stopTracks = () => {
     stream?.getTracks().forEach(track => track.stop())
+    stream = undefined
+  }
+
+  const close = () => {
+    stopTracks()
     if (context.state !== 'closed')
       void context.close()
   }
@@ -28,7 +33,12 @@ export async function recordForNode({ signal, listening }: Capture) {
       node.onprocessorerror = failed
       node.port.onmessage = event => resolve(event.data)
       context.createMediaStreamSource(stream!).connect(node).connect(context.destination)
-      listening(() => node.port.postMessage('stop'))
+      listening(() => {
+        // Release the microphone even if the worklet is suspended. Keep the
+        // context open just long enough to return the buffered samples.
+        stopTracks()
+        node.port.postMessage('stop')
+      })
     })
   }
   finally {

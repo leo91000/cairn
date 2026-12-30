@@ -69,7 +69,11 @@ export async function mockSpeech(page: Page) {
     class Worklet {
       port = {
         onmessage: (_: unknown) => {},
-        postMessage: () => this.port.onmessage({ data: new Float32Array([0, 0.5, 0, -0.5]) }),
+        postMessage: () => {
+          window.addEventListener('deliver-audio', () => {
+            this.port.onmessage({ data: new Float32Array([0, 0.5, 0, -0.5]) })
+          }, { once: true })
+        },
       }
     }
 
