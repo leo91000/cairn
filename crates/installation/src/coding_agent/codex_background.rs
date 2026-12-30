@@ -110,7 +110,42 @@ pub(crate) async fn run_authorized<T>(
         let mut config = s.config.clone();
         config.home = directory.path().to_owned();
         authorize.recheck().await?;
-        let mut session = Session::codex(&config, &home, &[], Some(&cwd)).await?;
+
+        // A foreground request can arrive while initialize is still waiting for Codex.
+        // Keep the same subscription through startup, authentication and the operation.
+        let interrupted = async {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => Error::unavailable(STOPPED),
+                () = s.shutdown.cancelled() => Error::unavailable(STOPPED),
+                () = authorize.cancelled() => Error::forbidden("The accepted job was cancelled."),
+                requested = yield_requested(s) => match requested {
+                    Ok(()) => Error::unavailable(YIELDED),
+                    Err(error) => error,
+                },
+            }
+        };
+        tokio::pin!(interrupted);
+
+        let mut session = {
+            let cancel = CancellationToken::new();
+            let startup = Session::codex_until(&config, &home, &[], Some(&cwd), &cancel);
+            tokio::pin!(startup);
+            tokio::select! {
+                biased;
+                result = &mut startup => result?,
+                error = &mut interrupted => {
+                    // Drain startup before returning the lease, even if initialization
+                    // won the race with cancellation and handed us a live session.
+                    cancel.cancel();
+                    if let Ok(session) = startup.await {
+                        session.close().await;
+                    }
+                    return Err(error);
+                }
+            }
+        };
+
         let authenticated = async {
             authorize.recheck().await?;
             let mut auth = Client::from_socket(home.join(broker::SOCKET))
@@ -122,24 +157,8 @@ pub(crate) async fn run_authorized<T>(
         };
         let result = tokio::select! {
             biased;
-            () = stop.cancelled() => {
-                Err(Error::unavailable(STOPPED))
-            }
-            () = s.shutdown.cancelled() => {
-                Err(Error::unavailable(STOPPED))
-            }
-            () = authorize.cancelled() => {
-                Err(Error::forbidden("The accepted job was cancelled."))
-            }
-            requested = yield_requested(s) => {
-                match requested {
-                    Ok(()) => Err(Error::unavailable(YIELDED)),
-                    Err(error) => Err(error),
-                }
-            }
-            result = authenticated => {
-                result
-            }
+            error = &mut interrupted => Err(error),
+            result = authenticated => result,
         };
         session.close().await;
         result
