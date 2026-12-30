@@ -1032,8 +1032,26 @@ pub(crate) fn authorized_input(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) ->
         return Ok(true);
     };
     if !wakeup.id.starts_with(WAKE) {
-        let sources = waits::sources(condition);
-        if !sources.iter().any(|member| followed(member)) {
+        // A settled any-group keeps null for the losing slots. Revoking
+        // access to an unused source cannot cancel another member's result.
+        let settled = wakeup
+            .progress
+            .observation
+            .as_ref()
+            .and_then(|observation| observation.members.as_ref())
+            .filter(|_| matches!(condition, WaitCondition::Group { mode, .. } if mode == "any"));
+        let mut sources = waits::sources(condition)
+            .into_iter()
+            .enumerate()
+            .filter(|(index, member)| {
+                followed(member)
+                    && settled
+                        .and_then(|members| members.get(*index))
+                        .is_none_or(|member| member.result.is_some())
+            })
+            .map(|(_, member)| member)
+            .peekable();
+        if sources.peek().is_none() {
             return Ok(true);
         }
         let Some((id, grant)) = db.kv_as::<(String, String)>(&binding_key(chat_id))? else {
@@ -1042,8 +1060,6 @@ pub(crate) fn authorized_input(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) ->
         return Ok(id == wakeup.id
             && grant == conditions::github_grant(db, run)?
             && sources
-                .into_iter()
-                .filter(|member| followed(member))
                 .all(|member| waits::access(db, run, &waits::condition_wire(member)).is_ok()));
     }
     let request = waits::condition_wire(condition);

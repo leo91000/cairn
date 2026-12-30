@@ -901,7 +901,7 @@ async fn a_refresh_withdraws_approval_while_a_ready_wait_is_held() {
 }
 
 #[tokio::test]
-async fn a_new_head_cannot_resurrect_a_losing_member_of_a_settled_group() {
+async fn a_new_head_and_revocation_leave_the_winning_task_and_null_github_slot_intact() {
     let f = Fixture::new().await;
     let first = f.target().await;
     let mut node = pr_checks::follow_pr();
@@ -935,6 +935,14 @@ async fn a_new_head_cannot_resurrect_a_losing_member_of_a_settled_group() {
     let members = &ready["wakeup"]["observation"]["members"];
     assert!(members[1]["result"].is_object(), "{ready}");
     assert!(members[0]["result"].is_null(), "{members}");
+
+    f.disable_github().await;
+    poll_once(&f.s).await.unwrap();
+    assert!(f.tick().await["wakeup"].is_null());
+    let resumed = f.resumed_observation().await;
+    assert!(resumed.contains(r#""result":null"#), "{resumed}");
+    assert!(resumed.contains(r#""status":"succeeded""#), "{resumed}");
+    assert!(!resumed.contains("unavailable"), "{resumed}");
 }
 
 #[tokio::test]
