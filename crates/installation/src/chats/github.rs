@@ -896,7 +896,7 @@ fn reconcile_checks(
 #[derive(Clone, Copy)]
 enum Evidence<'a> {
     Snapshot(&'a Snapshot),
-    Superseded(&'a str, Option<&'a str>),
+    Superseded(&'a Value),
     Partial(&'a Value),
     Rejected(&'a ReadHead),
 }
@@ -1095,8 +1095,18 @@ fn refresh_aliases(
                 .is_none_or(|old| !head.eq_ignore_ascii_case(old))
         };
         let contradicted = match evidence {
-            Evidence::Superseded(head, other) => {
-                different_head(head) || other.is_some_and(different_head)
+            Evidence::Superseded(result) => {
+                // A stale watch can discover a closure on the very head
+                // already displayed by a different project.
+                result["status"]
+                    .as_str()
+                    .is_some_and(|status| status != previous.status)
+                    || result["currentHeadSha"]
+                        .as_str()
+                        .is_some_and(different_head)
+                    || result["intermediateHeadSha"]
+                        .as_str()
+                        .is_some_and(different_head)
             }
             Evidence::Rejected(read) => {
                 read.partial["headSha"].as_str().is_some_and(different_head)
@@ -1178,15 +1188,8 @@ pub(crate) fn observe_wait(
         && let Some(source) = &observation.source
         && source.authorize(db, run, &request).is_ok()
     {
-        if result["state"] == "superseded"
-            && let Some(head) = result["currentHeadSha"].as_str()
-        {
-            refresh_aliases(
-                db,
-                run,
-                &request,
-                Evidence::Superseded(head, result["intermediateHeadSha"].as_str()),
-            )?;
+        if result["state"] == "superseded" && result["currentHeadSha"].is_string() {
+            refresh_aliases(db, run, &request, Evidence::Superseded(result))?;
         } else if result["state"] == "unavailable" && result["headSha"].is_string() {
             refresh_aliases(db, run, &request, Evidence::Partial(result))?;
         }

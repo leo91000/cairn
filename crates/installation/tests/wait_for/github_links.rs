@@ -2373,43 +2373,53 @@ async fn detaching_a_child_drops_only_requester_dependent_subscribers() {
 
 #[tokio::test]
 async fn supersession_from_a_hidden_link_withdraws_success_on_a_visible_alias() {
-    let f = Fixture::new().await;
-    let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
-    let mut node = pr_checks::follow_pr();
-    f.github.state(&json!({"pr":node}));
-    let mut input = json!({"type":"github_follow","kind":"pull","number":7,"projectId":f.project});
-    let snapshot = f.schedule(input.clone()).await;
-    change(&f, "alice", item(&f, "unlink")).await;
-    let mut other = item(&f, "link");
-    other["projectId"] = alias.into();
-    change(&f, "alice", other.clone()).await;
-    poll_once(&f.s).await.unwrap();
-    other["action"] = "remind".into();
-    other["events"] = json!(["success"]);
-    change(&f, "alice", other).await;
-    let checks = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
-    node["commits"] = pr_checks::pr(&[checks], &["CI"])["commits"].clone();
-    f.github.state(&json!({"pr":node}));
-    poll_once(&f.s).await.unwrap();
-    assert_eq!(
-        list(&f.s, "alice", "alertsOnly=true").await["links"][0]["alerts"],
-        json!(["success"])
-    );
-    input["headSha"] = SHA.into();
-    input["events"] = json!(["merged"]);
-    input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
-    node["headRefOid"] = "2".repeat(40).into();
-    f.github.state(&json!({"pr":node}));
-    let pushed = f.schedule(input).await;
-    assert_eq!(pushed["observation"]["state"], "superseded");
-    let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
-    assert_eq!(view["links"].as_array().unwrap().len(), 1);
-    assert_eq!(view["links"][0]["unavailable"], true);
-    assert!(view["links"][0]["checks"].is_null());
-    assert_eq!(
-        list(&f.s, "alice", "alertsOnly=true").await["links"],
-        json!([])
-    );
+    for state in ["OPEN", "CLOSED", "MERGED"] {
+        let f = Fixture::new().await;
+        let alias = add_project(&f, "git@github.com:fixture/repo.git").await;
+        let mut node = pr_checks::follow_pr();
+        f.github.state(&json!({"pr":node}));
+        let mut input =
+            json!({"type":"github_follow","kind":"pull","number":7,"projectId":f.project});
+        let snapshot = f.schedule(input.clone()).await;
+        change(&f, "alice", item(&f, "unlink")).await;
+        let mut other = item(&f, "link");
+        other["projectId"] = alias.into();
+        change(&f, "alice", other.clone()).await;
+        poll_once(&f.s).await.unwrap();
+        other["action"] = "remind".into();
+        other["events"] = json!(["success"]);
+        change(&f, "alice", other).await;
+        let checks = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
+        node["commits"] = pr_checks::pr(&[checks], &["CI"])["commits"].clone();
+        // A terminal state can supersede the original watch without moving
+        // the head the alias saw on its last successful read.
+        if state != "OPEN" {
+            node["headRefOid"] = "2".repeat(40).into();
+            node["commits"]["nodes"][0]["commit"]["oid"] = node["headRefOid"].clone();
+        }
+        f.github.state(&json!({"pr":node}));
+        poll_once(&f.s).await.unwrap();
+        assert_eq!(
+            list(&f.s, "alice", "alertsOnly=true").await["links"][0]["alerts"],
+            json!(["success"])
+        );
+        input["headSha"] = SHA.into();
+        input["events"] = json!(["merged"]);
+        input["baseline"] = snapshot["observation"]["pluginResult"]["baseline"].clone();
+        node["headRefOid"] = "2".repeat(40).into();
+        node["state"] = state.into();
+        f.github.state(&json!({"pr":node}));
+        let pushed = f.schedule(input).await;
+        assert_eq!(pushed["observation"]["state"], "superseded");
+        let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        assert_eq!(view["links"].as_array().unwrap().len(), 1);
+        assert_eq!(view["links"][0]["unavailable"], true);
+        assert!(view["links"][0]["checks"].is_null());
+        assert_eq!(
+            list(&f.s, "alice", "alertsOnly=true").await["links"],
+            json!([])
+        );
+    }
 }
 
 #[tokio::test]
