@@ -43,7 +43,13 @@ def element_boxes(elements):
     boxes = []
     for item in elements[:160]:
         bounds = rectangle(item)
-        box = {k: round(value, 6) for k, value in bounds.items()}
+        # Quantize edges together. Rounding position and size independently
+        # can move a flush edge outside the frame when a client reuses it.
+        x = round(bounds["x"], 6)
+        y = round(bounds["y"], 6)
+        right = min(1, round(bounds["x"] + bounds["width"], 6))
+        bottom = min(1, round(bounds["y"] + bounds["height"], 6))
+        box = {"x": x, "y": y, "width": round(right - x, 6), "height": round(bottom - y, 6)}
         if box["width"] > 0 and box["height"] > 0:
             boxes.append(box)
     return sorted(boxes, key=lambda b: b["width"] * b["height"])

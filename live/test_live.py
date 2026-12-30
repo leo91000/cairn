@@ -666,6 +666,21 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.session.captures)
         await self.call("stop")
 
+    async def test_element_touching_frame_edges_round_trips_as_an_annotation(self):
+        await self.start("browser")
+        await self.session.browser.page.set_content("""
+            <div style="position:fixed;left:326px;right:0;top:50%;bottom:0"></div>
+        """)
+        frame = await self.call("frame")
+        box = next(item for item in frame["elements"] if item["x"] > 0)
+        for action in ("redact", "box", "crop"):
+            event = {"reference": frame["reference"], "marks": [{"action": action, **box}]}
+            result = await self.call("frame", event=event)
+            self.assertTrue(result["annotated"])
+            if action == "crop":
+                cropped = decode(base64.b64decode(result["jpeg"]))
+                self.assertEqual((cropped.width, cropped.height), (954, 400))
+
     async def test_annotations_are_bound_to_a_historical_frame(self):
         await self.start("browser")
         page = self.session.browser.page
