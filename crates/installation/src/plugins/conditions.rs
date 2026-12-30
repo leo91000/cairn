@@ -586,9 +586,10 @@ pub(crate) async fn observe_with(
         return Ok((
             Observed {
                 started_at,
-                github_snapshot: (plugin == "github" && kind == "github_follow")
-                    .then(|| value.get("snapshot").cloned())
-                    .flatten(),
+                github_snapshot: (plugin == "github"
+                    && matches!(kind, "github_follow" | "github_pr_checks"))
+                .then(|| value.get("snapshot").cloned())
+                .flatten(),
                 result: None,
                 display: waiting_display(&value["display"], plugin),
                 check_after,
@@ -613,7 +614,11 @@ pub(crate) async fn observe_with(
     Ok((
         Observed {
             started_at,
-            github_snapshot: None,
+            github_snapshot: if plugin == "github" && kind == "github_pr_checks" {
+                result.remove("snapshot")
+            } else {
+                None
+            },
             result: Some(Value::Object(result)),
             display: None,
             check_after,

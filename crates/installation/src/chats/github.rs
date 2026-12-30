@@ -885,9 +885,9 @@ impl ReadHead {
             return None;
         }
         let raw = observed
-            .result
+            .github_snapshot
             .as_ref()
-            .or(observed.github_snapshot.as_ref())?;
+            .or(observed.result.as_ref())?;
         let head = if raw["state"] == "superseded" {
             &raw["currentHeadSha"]
         } else {
@@ -940,8 +940,7 @@ impl ReadHead {
         if followed(&self.condition) {
             identity.source = Some(self.source.clone());
         }
-        let target = condition(project, "pull", number);
-        refresh_aliases(db, run, &target, Evidence::Partial(&self.partial))?;
+        refresh_aliases(db, run, &request, Evidence::Partial(&self.partial))?;
         reconcile_refresh(db, run, &mut identity, Some(&self.partial), self.started_at)
     }
 }
@@ -961,8 +960,11 @@ fn refresh_aliases(
         Evidence::Snapshot(item) if !item.repository.eq_ignore_ascii_case(&repo) => return Ok(()),
         Evidence::Partial(raw)
             if !text(raw, "repository").eq_ignore_ascii_case(&repo)
-                || raw["kind"] != request["kind"]
-                || raw["number"] != request["number"] =>
+                || if request["type"] == "github_pr_checks" {
+                    raw["kind"] != "pull" || raw["number"] != request["prNumber"]
+                } else {
+                    raw["kind"] != request["kind"] || raw["number"] != request["number"]
+                } =>
         {
             return Ok(());
         }
@@ -1756,14 +1758,8 @@ fn reconcile_refresh(
         .unwrap_or_default();
     let intermediate = current.and_then(|value| value["intermediateHeadSha"].as_str());
     let current = current.filter(|value| value["state"] != "unavailable");
-    // The run can have advanced while this HTTP request was in flight.
-    let Some(latest) = db.run(text(run, "chatId"))? else {
-        return Ok(());
-    };
-    let run = &latest;
-    if link.authorize(db, run).is_err() {
-        return Ok(());
-    }
+    // Callers authorize the read on the latest run using the observing
+    // condition. A checks-only grant may withdraw evidence without follow.
     let mut owner = waits::Owner::for_run(db, run)?;
     let active = owner.resumable(run);
     let staged = owner.wakeup.is_none();
@@ -2156,6 +2152,11 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 return link.save(db, &probe.key, Some(now() + 10_000));
             }
             link.refreshing = false;
+            // The run can have advanced while the HTTP request was in flight.
+            let Some(run) = db.run(text(&run, "chatId"))? else {
+                link.item.unavailable = true;
+                return link.save(db, &probe.key, None);
+            };
             let observed = result.ok().and_then(|(observation, authority)| {
                 authority.authorize(db).ok()?;
                 let source = observation.source?;
@@ -2174,7 +2175,9 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 link.pending.clear();
                 refresh_aliases(db, &run, &request, Evidence::Snapshot(&snapshot))?;
                 publish(&mut link, snapshot, source.clone());
-                reconcile_refresh(db, &run, &mut link, Some(raw), started_at)?;
+                if link.authorize(db, &run).is_ok() {
+                    reconcile_refresh(db, &run, &mut link, Some(raw), started_at)?;
+                }
             } else {
                 // A failed refresh also supersedes an older observation
                 // still waiting on another group member before registration.
@@ -2190,7 +2193,9 @@ async fn refresh(s: &Service, probe: Probe, request: Value, run: Value) -> Resul
                 } else if link.authorize(db, &run).is_ok() {
                     record_read(db, &run, &link.item.repository, &request)?;
                 }
-                reconcile_refresh(db, &run, &mut link, partial.as_ref(), started_at)?;
+                if link.authorize(db, &run).is_ok() {
+                    reconcile_refresh(db, &run, &mut link, partial.as_ref(), started_at)?;
+                }
                 link.item.unavailable = true;
             }
             let watching = link.reminders.values().any(|r| !r.events.is_empty());

@@ -2726,7 +2726,7 @@ async fn bot_history_rotation_is_silent_and_a_new_same_second_comment_is_deliver
 
 #[tokio::test]
 async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() {
-    for failed_sibling in [false, true] {
+    for mode in ["partial", "superseded", "pending_checks"] {
         let f = Fixture::new().await;
         let task = f.target().await;
         let mut node = pr_checks::follow_pr();
@@ -2751,8 +2751,26 @@ async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() 
         incomplete["timelineItems"] = Value::Null;
         node["headRefOid"] = other.clone().into();
         node["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
-        f.github.state(&json!({"pr": node, "finalPr": incomplete}));
-        if failed_sibling {
+        if mode == "pending_checks" {
+            let ci = pr_checks::check("CI", "IN_PROGRESS", None, true);
+            let mut pending = pr_checks::pr(&[ci], &["CI"]);
+            pending["headRefOid"] = other.clone().into();
+            pending["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
+            f.github.state(&json!({"pr": pending}));
+            let checks = json!({
+                "type": "github_pr_checks",
+                "projectId": f.project,
+                "prNumber": 7,
+                "headSha": other,
+            });
+            assert_eq!(
+                f.group("all", vec![checks, f.github_condition()])
+                    .await
+                    .unwrap_err(),
+                502
+            );
+        } else if mode == "superseded" {
+            f.github.state(&json!({"pr": node, "finalPr": incomplete}));
             // The checks query confirms supersession. The workflow endpoint
             // has no fixture, so the batch as a whole cannot register.
             read["baseline"] = initial["baseline"].clone();
@@ -2764,6 +2782,7 @@ async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() 
                 .unwrap_err();
             assert_eq!(error, 502);
         } else {
+            f.github.state(&json!({"pr": node, "finalPr": incomplete}));
             let input = json!({
                 "conditions": [read],
                 "reason": "Read the PR again",
@@ -2784,9 +2803,79 @@ async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() 
         assert!(f.tick().await["wakeup"].is_null());
         let resumed = f.resumed_observation().await;
         assert!(resumed.contains("superseded"), "{resumed}");
-        assert!(resumed.contains(&other), "{resumed}");
+        // A checks observation invalidates the approval but its payload
+        // does not become a follow observation.
+        assert_eq!(
+            resumed.contains(&other),
+            mode != "pending_checks",
+            "{resumed}"
+        );
         assert!(!resumed.contains("approved"), "{resumed}");
     }
+}
+
+#[tokio::test]
+async fn rejected_registrations_can_withdraw_checks_without_a_follow_grant() {
+    let f = Fixture::new().await;
+    let path = format!("/api/agents/{MAIN_AGENT_ID}/plugin-grants");
+    let current = common::owner_api_route(&f.s, "GET", &path, json!({}))
+        .await
+        .unwrap();
+    common::owner_api_route(
+        &f.s,
+        "PUT",
+        &path,
+        json!({
+            "agentId": MAIN_AGENT_ID,
+            "revision": current["revision"],
+            "grants": [{
+                "instanceId": f.instance,
+                "access": {
+                    "type": "selected",
+                    "contributions": [
+                        {"kind": "condition", "name": "pr_checks", "resources": []},
+                        {"kind": "condition", "name": "workflow", "resources": []},
+                    ],
+                },
+            }],
+            "runCredentialInstances": [],
+        }),
+    )
+    .await
+    .unwrap();
+
+    let task = f.target().await;
+    let success = pr_checks::check("CI", "COMPLETED", Some("SUCCESS"), true);
+    let mut node = pr_checks::pr(&[success], &["CI"]);
+    f.github.state(&json!({"pr": node}));
+    let checks = json!({
+        "type": "github_pr_checks",
+        "projectId": f.project,
+        "prNumber": 7,
+        "headSha": SHA,
+    });
+    let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+    let group = f
+        .group("all", vec![checks.clone(), finished])
+        .await
+        .unwrap();
+    let initial = &group["wakeup"]["members"][0]["observation"]["pluginResult"];
+    assert_eq!(initial["conclusion"], "success");
+    node["headRefOid"] = "2".repeat(40).into();
+    f.github.state(&json!({"pr": node}));
+    assert_eq!(
+        f.group("all", vec![checks, f.github_condition()])
+            .await
+            .unwrap_err(),
+        502
+    );
+    f.finish().await;
+    f.set_status(&task, "succeeded").await;
+    wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+    assert!(f.tick().await["wakeup"].is_null());
+    let resumed = f.resumed_observation().await;
+    assert!(resumed.contains("superseded"), "{resumed}");
+    assert!(!resumed.contains("conclusion"), "{resumed}");
 }
 
 #[tokio::test]

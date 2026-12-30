@@ -648,15 +648,28 @@ return {
         local observe = if event.condition == "pr_checks" then prChecks
             elseif event.condition == "follow" then followItem
             else workflow
+        -- A rejected batch may still disprove the head of an earlier wait.
+        -- Keep a validated identity private even when no checks have settled.
+        local observed: any = {}
+        if event.condition == "pr_checks" then
+            event = table.clone(event)
+            event.input = table.clone(event.input)
+            event.input.observed = observed
+        end
         local ok, result, pr = pcall(observe, event, instance)
+        local snapshot = if observed.head then {
+            repository = repository(event),
+            prNumber = event.input.prNumber,
+            headSha = observed.head,
+        } else nil
         if not ok then
             if getmetatable(result) == Unavailable then
-                return { state = "unavailable", message = result.message }
+                return { state = "unavailable", message = result.message, snapshot = snapshot }
             end
             error(result, 0)
         end
         if result == nil then
-            return { state = "waiting", display = waiting(event, pr) }
+            return { state = "waiting", display = waiting(event, pr), snapshot = snapshot }
         end
         return result
     end,
