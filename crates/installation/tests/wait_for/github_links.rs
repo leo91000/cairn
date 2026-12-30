@@ -2726,7 +2726,15 @@ async fn bot_history_rotation_is_silent_and_a_new_same_second_comment_is_deliver
 
 #[tokio::test]
 async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() {
-    for mode in ["partial", "superseded", "pending_checks"] {
+    for mode in [
+        "partial",
+        "superseded",
+        "pending_checks",
+        "failed_checks",
+        "failed_watch",
+        "reverted_checks",
+        "reverted_watch",
+    ] {
         let f = Fixture::new().await;
         let task = f.target().await;
         let mut node = pr_checks::follow_pr();
@@ -2751,7 +2759,57 @@ async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() 
         incomplete["timelineItems"] = Value::Null;
         node["headRefOid"] = other.clone().into();
         node["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
-        if mode == "pending_checks" {
+        if mode.starts_with("reverted") {
+            f.github.state(&json!({"pr": node, "finalPr": incomplete}));
+            if mode == "reverted_checks" {
+                read = json!({
+                    "type": "github_pr_checks",
+                    "projectId": f.project,
+                    "prNumber": 7,
+                    "headSha": other,
+                });
+            } else {
+                read["baseline"] = initial["baseline"].clone();
+                read["events"] = json!(["merged"]);
+                read["headSha"] = other.clone().into();
+            }
+            assert_eq!(
+                f.group("all", vec![read, f.github_condition()])
+                    .await
+                    .unwrap_err(),
+                502
+            );
+        } else if matches!(mode, "failed_checks" | "failed_watch") {
+            // The first checks query confirms the new head. The handler
+            // itself then fails while reading rules or follow metadata.
+            if mode == "failed_checks" {
+                f.github.state(&json!({"pr": node, "rules": false}));
+                read = json!({
+                    "type": "github_pr_checks",
+                    "projectId": f.project,
+                    "prNumber": 7,
+                    "headSha": other,
+                });
+            } else {
+                node["timelineItems"] = Value::Null;
+                f.github.state(&json!({"pr": node}));
+                read["baseline"] = initial["baseline"].clone();
+                read["events"] = json!(["merged"]);
+                read["headSha"] = other.clone().into();
+            }
+            let input = json!({
+                "conditions": [read],
+                "reason": "Observe the replacement head",
+                "timeoutSeconds": 420,
+            });
+            assert_eq!(
+                wait_for::schedule(&f.s, &f.token, &input)
+                    .await
+                    .unwrap_err()
+                    .status,
+                502
+            );
+        } else if mode == "pending_checks" {
             let ci = pr_checks::check("CI", "IN_PROGRESS", None, true);
             let mut pending = pr_checks::pr(&[ci], &["CI"]);
             pending["headRefOid"] = other.clone().into();
@@ -2807,7 +2865,7 @@ async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() 
         // does not become a follow observation.
         assert_eq!(
             resumed.contains(&other),
-            mode != "pending_checks",
+            !mode.ends_with("checks"),
             "{resumed}"
         );
         assert!(!resumed.contains("approved"), "{resumed}");
@@ -2996,6 +3054,107 @@ async fn shared_refresh_remembers_a_reverted_push_before_delivering_comments() {
             assert!(view["links"][0]["headSha"].is_null());
         } else {
             assert_eq!(view["links"][0]["headSha"], SHA);
+        }
+    }
+}
+
+#[tokio::test]
+async fn transient_metadata_failures_after_identity_keep_pinned_polls_retryable() {
+    for checks in [false, true] {
+        let f = Fixture::new().await;
+        let mut node = pr_checks::follow_pr();
+        let mut request = json!({
+            "type": "github_follow",
+            "kind": "pull",
+            "projectId": f.project,
+            "number": 7,
+        });
+        if checks {
+            pr_checks::pending(&f);
+            request = json!({
+                "type": "github_pr_checks",
+                "projectId": f.project,
+                "prNumber": 7,
+                "headSha": SHA,
+            });
+        } else {
+            f.github.state(&json!({"pr": node}));
+            let result = f.schedule(request.clone()).await;
+            request["baseline"] = result["observation"]["pluginResult"]["baseline"].clone();
+            request["events"] = json!(["merged"]);
+            request["headSha"] = SHA.into();
+        }
+        assert_eq!(f.schedule(request).await["deferred"], true);
+        f.finish().await;
+        node["timelineItems"] = Value::Null;
+        f.github.state(&json!({"pr": node, "rules": false}));
+        conditions::poll_once(&f.s).await.unwrap();
+        let failed = f.s.chat_detail(&f.chat).await.unwrap();
+        assert!(failed["wakeup"]["lastError"].is_string());
+        assert!(failed["wakeup"]["observation"].is_null());
+
+        if checks {
+            pr_checks::pending(&f);
+        } else {
+            f.github.state(&json!({"pr": pr_checks::follow_pr()}));
+        }
+        f.next_poll().await;
+        conditions::poll_once(&f.s).await.unwrap();
+        let recovered = f.s.chat_detail(&f.chat).await.unwrap();
+        assert!(recovered["wakeup"].is_object());
+        assert!(recovered["wakeup"].get("lastError").is_none());
+        assert!(recovered["wakeup"]["observation"].is_null());
+    }
+}
+
+#[tokio::test]
+async fn shared_refresh_matches_check_results_and_retracts_a_reopened_closure() {
+    for state in ["OPEN", "CLOSED", "MERGED", "reopened"] {
+        let f = Fixture::new().await;
+        let task = f.target().await;
+        let mut node = pr_checks::follow_pr();
+        let failure = pr_checks::check("CI", "COMPLETED", Some("FAILURE"), true);
+        let pr = pr_checks::pr(&[failure], &["CI", "Unposted"]);
+        node["baseRef"] = pr["baseRef"].clone();
+        node["commits"] = pr["commits"].clone();
+        node["state"] = if state == "reopened" { "CLOSED" } else { state }.into();
+        f.github.state(&json!({"pr":node}));
+        let checks = json!({
+            "type": "github_pr_checks",
+            "projectId": f.project,
+            "prNumber": 7,
+            "headSha": SHA,
+        });
+        let finished = json!({"type": "task_finished", "chatId": task["chatId"]});
+        let group = f.group("all", vec![checks, finished]).await.unwrap();
+        let prior = &group["wakeup"]["members"][0]["observation"]["pluginResult"];
+        if state == "OPEN" {
+            assert_eq!(prior["conclusion"], "failure");
+            assert_eq!(prior["missingChecks"], json!(["Unposted"]));
+        } else {
+            assert_eq!(prior["state"], "closed");
+        }
+        f.finish().await;
+        if state == "reopened" {
+            node["state"] = "OPEN".into();
+            f.github.state(&json!({"pr":node}));
+        }
+        change(&f, "alice", item(&f, "refresh")).await;
+        poll_once(&f.s).await.unwrap();
+        let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        assert_eq!(
+            view["links"][0]["status"],
+            node["state"].as_str().unwrap().to_lowercase()
+        );
+        f.set_status(&task, "succeeded").await;
+        wait_for::tick_groups(&f.s, &HashSet::new()).await.unwrap();
+        let ready = f.s.chat_detail(&f.chat).await.unwrap();
+        let result = &ready["wakeup"]["observation"]["members"][0]["result"];
+        if state == "reopened" {
+            assert_eq!(result["state"], "unavailable");
+            assert!(result["pluginResult"].is_null());
+        } else {
+            assert_eq!(&result["pluginResult"], prior, "{state}: {result}");
         }
     }
 }

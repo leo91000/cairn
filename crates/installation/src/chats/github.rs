@@ -862,7 +862,7 @@ fn reconcile_checks(
 
 enum Evidence<'a> {
     Snapshot(&'a Snapshot),
-    Superseded(&'a str),
+    Superseded(&'a str, Option<&'a str>),
     Partial(&'a Value),
 }
 
@@ -989,7 +989,9 @@ fn refresh_aliases(
                 .is_none_or(|old| !head.eq_ignore_ascii_case(old))
         };
         let contradicted = match evidence {
-            Evidence::Superseded(head) => different_head(head),
+            Evidence::Superseded(head, other) => {
+                different_head(head) || other.is_some_and(different_head)
+            }
             Evidence::Partial(raw) => {
                 original
                     || raw["headSha"].as_str().is_some_and(different_head)
@@ -1066,7 +1068,12 @@ pub(crate) fn observe_wait(
         if result["state"] == "superseded"
             && let Some(head) = result["currentHeadSha"].as_str()
         {
-            refresh_aliases(db, run, &request, Evidence::Superseded(head))?;
+            refresh_aliases(
+                db,
+                run,
+                &request,
+                Evidence::Superseded(head, result["intermediateHeadSha"].as_str()),
+            )?;
         } else if result["state"] == "unavailable" && result["headSha"].is_string() {
             refresh_aliases(db, run, &request, Evidence::Partial(result))?;
         }
@@ -1741,6 +1748,37 @@ fn shared_result(
     Ok(Some(result))
 }
 
+// The checks condition lists unposted requirements separately. Follow
+// mixes them with other pending results. Compare the same facts, preserving
+// multiplicity even for two apps with the same check name.
+fn check_outcomes<'a>(
+    details: &'a Value,
+    missing: Option<&'a Value>,
+) -> Vec<(&'a str, &'a str, &'a str)> {
+    let mut outcomes = details
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            (
+                text(entry, "name"),
+                text(entry, "type"),
+                text(entry, "state"),
+            )
+        })
+        .collect::<Vec<_>>();
+    if let Some(names) = missing.and_then(Value::as_array) {
+        outcomes.extend(
+            names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|name| (name, "missing", "pending")),
+        );
+    }
+    outcomes.sort_unstable();
+    outcomes
+}
+
 /// A separate read may confirm a push while an older poll is in flight,
 /// or while its completed result is waiting for execution capacity. Persist
 /// supersession in the same transaction so neither can launch on old data.
@@ -1929,7 +1967,8 @@ fn reconcile_refresh(
                 "checkDetails"
             };
             let details_changed = prior.0.get(prior_details).is_some_and(|details| {
-                details != &latest["checkDetails"]
+                check_outcomes(details, prior.0.get("missingChecks"))
+                    != check_outcomes(&latest["checkDetails"], None)
                     && (matches!(
                         snapshot.checks.as_deref(),
                         Some("failure" | "cancelled" | "pending")
@@ -1995,7 +2034,13 @@ fn reconcile_refresh(
                 || opinion_changed
                 || outdated_checks
                 || contradicted("review", "approved", snapshot.review.as_deref())
-                || (checks_only(member) && snapshot.status != "open")
+                || (checks_only(member)
+                    && !prior
+                        .0
+                        .get("pullRequestState")
+                        .and_then(Value::as_str)
+                        .unwrap_or("OPEN")
+                        .eq_ignore_ascii_case(&snapshot.status))
                 || contradicted("mergeable", "mergeable", snapshot.mergeable.as_deref())
                 || ["open", "closed", "merged"]
                     .iter()

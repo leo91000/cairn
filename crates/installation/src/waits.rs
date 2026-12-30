@@ -849,7 +849,9 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     for result in checks {
         match result {
             Ok((index, observed)) => {
-                if !grouped
+                if let Some(error) = observed.transient_error() {
+                    failure.get_or_insert(error);
+                } else if !grouped
                     && let Some(value) = &observed.result
                     && value["state"] == "unavailable"
                 {

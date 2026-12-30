@@ -307,6 +307,18 @@ pub struct Observed {
     pub(crate) source: Option<ObservationSource>,
 }
 
+impl Observed {
+    // A transient failure after the identity read must still reject a new
+    // registration and back off a poll. Only the rejected registration can
+    // use that partial evidence to invalidate an older wait.
+    pub(crate) fn transient_error(&self) -> Option<Error> {
+        self.github_snapshot
+            .as_ref()
+            .filter(|value| value["retry"] == true)
+            .map(|_| Error::bad_gateway("GitHub could not confirm the full pull request state."))
+    }
+}
+
 /// All instances that the handler could read, with the exact grants and project
 /// origin used for the observation. This is Cairn-owned, installation-private data.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -907,7 +919,14 @@ pub async fn poll_once(s: &Service) -> Result<()> {
         .map(|(condition, group)| async move {
             let (first, run, _) = &group[0];
             let observer = text(run, "chatId").to_owned();
-            let observed = observe_with(s, run, &condition, Some(first.clone()), None).await;
+            let observed = observe_with(s, run, &condition, Some(first.clone()), None)
+                .await
+                .and_then(
+                    |(observation, authority)| match observation.transient_error() {
+                        Some(error) => Err(error),
+                        None => Ok((observation, authority)),
+                    },
+                );
             // A grouped plugin result and its winning snapshot are one write.
             // Coalesced observations may cover multiple runs, so acquire their
             // receipt locks in the same order across concurrent observers.

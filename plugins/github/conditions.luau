@@ -666,10 +666,17 @@ return {
             if getmetatable(result) == Unavailable then
                 return { state = "unavailable", message = result.message, snapshot = snapshot }
             end
+            if snapshot then
+                snapshot.retry = true
+                return { state = "waiting", snapshot = snapshot }
+            end
             error(result, 0)
         end
         if result == nil then
             return { state = "waiting", display = waiting(event, pr), snapshot = snapshot }
+        end
+        if snapshot and result.state == "superseded" and result.currentHeadSha ~= observed.head then
+            result.intermediateHeadSha = observed.head
         end
         return result
     end,

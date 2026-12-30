@@ -437,13 +437,24 @@ local function observe(input: any, name: string, instance: string?, readChecks: 
     local observed = {}
     local ok, result = pcall(read, input, name, instance, readChecks, observed)
     if ok then
+        if result.state == "superseded" and observed.head ~= result.currentHeadSha then
+            result.intermediateHeadSha = observed.head
+        end
         return result
     end
     -- A shared read has no pin. Retain only validated heads if loading
     -- the rest of the snapshot fails. Any two distinct heads suffice to
     -- invalidate every pinned mission, even after a force-push back.
     local head = observed.final or observed.head
-    if head and not input.headSha then
+    if head and input.headSha then
+        -- A pinned poll stays retryable. If registration fails instead,
+        -- an earlier wait must still forget a head disproved by this read.
+        return {
+            state = "waiting",
+            snapshot = { retry = true, repository = name, number = input.number, headSha = head },
+        }
+    end
+    if head then
         return {
             state = "unavailable",
             message = "GitHub could not confirm the full pull request state.",
