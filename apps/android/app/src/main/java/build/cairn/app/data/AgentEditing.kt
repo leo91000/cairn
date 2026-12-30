@@ -135,6 +135,8 @@ fun withFallback(edited: Agent, saved: Agent?, choice: AgentFallback?): Agent =
 fun fallbackProblem(agent: Agent): String? {
     val fallback = agent.chosenFallback ?: return null
     return when {
+        fallback.provider == ACP || agent.provider == ACP ->
+            "ACP ne permet pas de modèle de secours."
         fallback.provider != agent.provider -> null
         agent.model.isBlank() || fallback.model.isBlank() ->
             "Pour un secours avec le même assistant de code, choisissez les deux modèles par leur nom."
@@ -218,6 +220,17 @@ fun agentErrors(draft: AgentDraft): Map<AgentSection, String> = buildMap {
     )
         put(AgentSection.Engine, "Choisissez un modèle et un niveau de réflexion valides.")
     else fallbackProblem(agent)?.let { put(AgentSection.Engine, it) }
+    if (agent.provider == ACP) {
+        if (acpInstance(agent.model) == null)
+            put(AgentSection.Engine, "Choisissez une instance ACP et son modèle.")
+        if (agent.access.backend != VM_BACKEND)
+            put(
+                AgentSection.Nodes,
+                "ACP nécessite une VM Firecracker. Désactivez le choix automatique et l’exécution native, puis choisissez vos machines VM.",
+            )
+        if (agent.access.sandbox != "yolo")
+            put(AgentSection.Sandbox, "ACP nécessite le mode YOLO dans la VM.")
+    }
     if (draft.timeout.trim().toIntOrNull() !in 0..720)
         put(AgentSection.Advanced, "Saisissez une limite entre 1 et 720 minutes.")
 }
@@ -226,6 +239,7 @@ fun agentErrors(draft: AgentDraft): Map<AgentSection, String> = buildMap {
 fun sectionOfError(message: String): AgentSection? {
     val text = message.lowercase()
     return when {
+        "acp" in text && ("model" in text || "instance" in text) -> AgentSection.Engine
         "exclusive" in text || "node" in text -> AgentSection.Nodes
         "plugin" in text || "instance" in text || "delegation" in text -> AgentSection.Plugins
         "mcp" in text || "tool" in text -> AgentSection.Mcp
@@ -298,6 +312,12 @@ fun agentNodeChoices(nodes: List<ExecutionNode>, backend: String? = null): List<
                     (it.capabilities.backend == NATIVE_BACKEND) == (backend == NATIVE_BACKEND))
         }
 }
+
+/** A matching VM target is not an assertion that the node is currently online. */
+fun Agent.acpTargets(nodes: List<ExecutionNode>): List<ExecutionNode> =
+    agentNodeChoices(nodes, VM_BACKEND).filter {
+        access.runsOn(it.id) && it.capabilities.os == LINUX && it.capabilities.arch == "x86_64"
+    }
 
 /** A run permission the agent holds on a node it cannot use. */
 data class HeldNode(val id: String, val name: String?, val otherBackend: Boolean)

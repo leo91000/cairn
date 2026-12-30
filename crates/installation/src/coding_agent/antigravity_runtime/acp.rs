@@ -1,4 +1,5 @@
 use super::{GEMINI, GOOGLE_CLOUD, failure, hook::Mode, turn};
+use crate::coding_agent::generic_runtime;
 use crate::platform::libc;
 use crate::{
     attachments,
@@ -181,6 +182,8 @@ fn compact_stop_tool(step: &mut Value) {
 /// receipt, delivery and provider-diagnostic handling as the headless adapter.
 pub(super) struct Session {
     client: Client<ChildStdin>,
+    catalog: Option<generic_runtime::ModelGuard>,
+    catalog_secrets: Vec<String>,
     pub id: String,
     pub compact_available: bool,
     pending: Option<Prompt>,
@@ -328,6 +331,8 @@ struct Prompt {
     id: u64,
     answer: String,
     answer_step: Option<i64>,
+    /// Byte offsets of tool calls that may have interrupted a credential.
+    pending_boundaries: Vec<usize>,
     answer_bytes: usize,
     closed_answer: bool,
     last_answer: String,
@@ -409,6 +414,69 @@ impl Prompt {
         Some(answer_step(step, "DONE", ""))
     }
 
+    fn tool_boundary(&mut self, secrets: &[String]) -> Option<Value> {
+        if self.pending_boundaries.is_empty()
+            && generic_runtime::secret_prefix(self.answer.trim_end(), secrets).is_none()
+        {
+            return self.close_answer();
+        }
+        if self.pending_boundaries.last() != Some(&self.answer.len()) {
+            self.pending_boundaries.push(self.answer.len());
+        }
+        None
+    }
+
+    /// Only join replies across a tool when a credential actually crosses it.
+    /// Until the suffix is unambiguous, leave the original preview unchanged.
+    fn resolve_boundaries(
+        &mut self,
+        secrets: &[String],
+        next_step: &mut i64,
+        finished: bool,
+    ) -> Vec<Event> {
+        let Some(&first) = self.pending_boundaries.first() else {
+            return Vec::new();
+        };
+        let mut separate = Vec::new();
+        for &boundary in &self.pending_boundaries {
+            let (before, after) = self.answer.split_at(boundary);
+            let mut pending = false;
+            let joined = secrets.iter().any(|secret| {
+                let start = before.ceil_char_boundary(before.len().saturating_sub(secret.len()));
+                before[start..].char_indices().any(|(offset, _)| {
+                    let Some(rest) = secret.strip_prefix(&before[start + offset..]) else {
+                        return false;
+                    };
+                    pending |= rest.starts_with(after);
+                    !rest.is_empty() && after.starts_with(rest)
+                })
+            });
+            if !joined {
+                if pending && !finished {
+                    return Vec::new();
+                }
+                separate.push(boundary - first);
+            }
+        }
+        self.pending_boundaries.clear();
+        let tail = self.answer.split_off(first);
+        let mut events = Vec::new();
+        let mut offset = 0;
+        for end in separate {
+            events.extend(
+                self.append_answer(&tail[offset..end], next_step)
+                    .map(Event::Step),
+            );
+            events.extend(self.close_answer().map(Event::Step));
+            offset = end;
+        }
+        events.extend(
+            self.append_answer(&tail[offset..], next_step)
+                .map(Event::Step),
+        );
+        events
+    }
+
     fn final_response(&self) -> &str {
         let trimmed = self.answer.trim_end();
         if !trimmed.is_empty() {
@@ -418,7 +486,7 @@ impl Prompt {
         }
     }
 
-    fn settle_tools(&mut self) -> Vec<Value> {
+    fn settle_tools(&mut self, catalog: bool) -> Vec<Value> {
         std::mem::take(&mut self.tools)
             .into_values()
             .filter_map(|mut tool| {
@@ -429,7 +497,7 @@ impl Prompt {
                     return None;
                 }
                 tool.fields["status"] = "cancelled".into();
-                Some(tool_step(tool.index, &tool.fields, false))
+                Some(tool_step(tool.index, &tool.fields, false, catalog))
             })
             .collect()
     }
@@ -471,6 +539,28 @@ fn offers_compaction(message: &Message, id: &str) -> Option<bool> {
 }
 
 impl Session {
+    pub async fn open_catalog(
+        child: &mut Child,
+        plan: &Value,
+        launch: &generic_runtime::Started,
+        previous: &str,
+    ) -> Result<Self> {
+        let (client, id) = generic_runtime::open(child, plan, launch, previous).await?;
+        Ok(Self {
+            client,
+            catalog: Some(generic_runtime::ModelGuard::new(&launch.launch)),
+            catalog_secrets: launch.secrets.clone(),
+            id,
+            compact_available: false,
+            pending: None,
+            next_step: 0,
+            stderr: Arc::default(),
+            native_disk_diagnostics: false,
+            settles_subagents: false,
+            lasting_subagents: false,
+        })
+    }
+
     pub async fn open(
         child: &mut Child,
         plan: &Value,
@@ -612,6 +702,8 @@ impl Session {
         }
         Ok(Self {
             client,
+            catalog: None,
+            catalog_secrets: Vec::new(),
             id,
             compact_available: compact_available == Some(true),
             pending: None,
@@ -751,10 +843,14 @@ impl Session {
     pub async fn dispatch(&mut self, prompt: PreparedRequest) -> Result<()> {
         self.stderr.reset();
         let id = self.client.dispatch(prompt).await?;
+        if let Some(guard) = &mut self.catalog {
+            guard.begin_stream();
+        }
         self.pending = Some(Prompt {
             id,
             answer: String::new(),
             answer_step: None,
+            pending_boundaries: Vec::new(),
             answer_bytes: 0,
             closed_answer: false,
             last_answer: String::new(),
@@ -825,7 +921,7 @@ impl Session {
             .flush_deferred_text(&mut prompt, Duration::from_millis(100), None)
             .await;
         prompt.answer.push_str(&delta);
-        let cancelled_tools = prompt.settle_tools();
+        let cancelled_tools = prompt.settle_tools(self.catalog.is_some());
         let mut answers = std::mem::take(&mut prompt.cancelled_answers);
         if !prompt.answer.is_empty() {
             let step = prompt.answer_step.unwrap_or_else(|| {
@@ -848,7 +944,7 @@ impl Session {
         wait: Duration,
         completed: Option<&Value>,
     ) -> (String, Option<NativeWarning>) {
-        if prompt.deferred_text.is_empty() && completed.is_none() {
+        if self.catalog.is_some() || (prompt.deferred_text.is_empty() && completed.is_none()) {
             return (String::new(), None);
         }
         let mut errors = self
@@ -925,10 +1021,20 @@ impl Session {
     }
 
     pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
-        if let Some(supported) = offers_compaction(&message, &self.id) {
+        if self.catalog.is_none()
+            && let Some(supported) = offers_compaction(&message, &self.id)
+        {
             self.compact_available = supported;
         }
         match message {
+            Message::Request { id, method, params }
+                if self.catalog.is_some()
+                    && method == "session/request_permission"
+                    && self.pending.as_ref().is_some_and(|p| !p.cancelling) =>
+            {
+                let outcome = generic_runtime::permission(&self.id, &params);
+                self.client.reply(id, Ok(outcome)).await?;
+            }
             Message::Request { id, method, params } => {
                 self.client.respond(id, method, params).await?;
             }
@@ -937,10 +1043,19 @@ impl Session {
                 mut update,
                 metadata,
             } if session_id == self.id => {
-                drop(metadata);
                 let Some(prompt) = &mut self.pending else {
                     return Ok(Vec::new());
                 };
+                let reset = self.catalog.is_some()
+                    && [&update["_meta"], &metadata]
+                        .iter()
+                        .any(|meta| meta["retry"] == true && meta["reset"] == true);
+                if let Some(guard) = &mut self.catalog {
+                    if reset {
+                        guard.begin_stream();
+                    }
+                    guard.observe(&update)?;
+                }
                 let step = match text(&update, "sessionUpdate") {
                     "agent_message_chunk" => {
                         let content = &update["content"];
@@ -970,8 +1085,30 @@ impl Session {
                                 "Antigravity response exceeded the supported limit.",
                             ));
                         }
+                        if let Some(&boundary) = prompt.pending_boundaries.first() {
+                            if reset {
+                                prompt.answer_bytes += prompt.answer.len() - boundary;
+                                prompt.answer.truncate(boundary);
+                                prompt.pending_boundaries.truncate(1);
+                            }
+                            prompt.answer.push_str(delta);
+                            return Ok(prompt.resolve_boundaries(
+                                &self.catalog_secrets,
+                                &mut self.next_step,
+                                false,
+                            ));
+                        }
+                        // Gemini marks the first replacement chunk after a
+                        // native retry. Replace the active answer in both the
+                        // stream and the durable response, keeping its item ID.
+                        if reset {
+                            prompt.answer_bytes += prompt.answer.len();
+                            prompt.answer.clear();
+                        }
                         let released = prompt.release_presented(&mut self.next_step);
-                        let warning = if executor_warning(delta).is_some() {
+                        let warning = if self.catalog.is_some() {
+                            None
+                        } else if executor_warning(delta).is_some() {
                             Some(DeferredText::Warning(delta.into()))
                         } else if presented_warning(delta) {
                             Some(DeferredText::Presented(delta.into()))
@@ -983,7 +1120,11 @@ impl Session {
                             prompt.deferred_text.push(warning);
                             None
                         } else if prompt.deferred_text.is_empty() {
-                            prompt.append_answer(delta, &mut self.next_step)
+                            let mut step = prompt.append_answer(delta, &mut self.next_step);
+                            if reset && let Some(step) = &mut step {
+                                step["replace_answer"] = true.into();
+                            }
+                            step
                         } else {
                             // Keep succeeding text in order until the worker
                             // log can distinguish answer text from a refusal.
@@ -1010,6 +1151,13 @@ impl Session {
                                 "Antigravity returned an invalid tool call ID.",
                             ));
                         }
+                        // ACP tool details can contain credentials and arbitrary command
+                        // output. For catalog agents retain only typed activity, never
+                        // project native arguments or transcripts into the timeline.
+                        if self.catalog.is_some() {
+                            update = generic_runtime::tool_activity(&update);
+                        }
+                        let id = text(&update, "toolCallId");
                         let new_tool = !prompt.tools.contains_key(id);
                         if prompt.tools.len() >= 16_384 && new_tool {
                             return Err(Error::bad_gateway(
@@ -1076,7 +1224,12 @@ impl Session {
                             }
                         }
 
-                        let step = tool_step(tool.index, call, self.native_disk_diagnostics);
+                        let step = tool_step(
+                            tool.index,
+                            call,
+                            self.native_disk_diagnostics,
+                            self.catalog.is_some(),
+                        );
                         // These calls complete once the child starts or resumes.
                         if step["state"] == "DONE" {
                             let tool_name = text(&step, "tool_name");
@@ -1110,7 +1263,9 @@ impl Session {
                                 tool.bytes = 0;
                             }
                         }
-                        let closed_answer = new_tool.then(|| prompt.close_answer()).flatten();
+                        let closed_answer = new_tool
+                            .then(|| prompt.tool_boundary(&self.catalog_secrets))
+                            .flatten();
                         return Ok(released
                             .into_iter()
                             .chain(closed_answer)
@@ -1132,6 +1287,13 @@ impl Session {
                     ));
                 }
                 if let Err(error) = &result {
+                    if self.catalog.is_some() {
+                        return Err(if error.code == -32000 {
+                            generic_runtime::auth_error()
+                        } else {
+                            Error::bad_gateway("The ACP agent rejected the prompt.")
+                        });
+                    }
                     if crate::coding_agent::acp::native_disk_failure(error) {
                         return Err(turn::antigravity_disk_error());
                     }
@@ -1153,6 +1315,12 @@ impl Session {
                         _ => {}
                     }
                 }
+                if let (Some(guard), Ok(report)) = (&self.catalog, &result) {
+                    guard.check(report)?;
+                    // Keep the pending response so the interrupted-answer path
+                    // withholds incomplete secrets at an output boundary.
+                    generic_runtime::check_stop(report)?;
+                }
                 let (status, error, acknowledged) = match &result {
                     Ok(result) => prompt_stop(result)?,
                     // JSON-RPC error messages are not native provider diagnostics.
@@ -1170,7 +1338,8 @@ impl Session {
                     Duration::from_secs(1)
                 };
                 let (delta, refusal) = self.flush_deferred_text(&mut prompt, wait, completed).await;
-                let mut events = Vec::new();
+                let mut events =
+                    prompt.resolve_boundaries(&self.catalog_secrets, &mut self.next_step, true);
                 if !delta.is_empty() {
                     prompt.answer.push_str(&delta);
                     let step = *prompt.answer_step.get_or_insert_with(|| {
@@ -1197,7 +1366,12 @@ impl Session {
                 if let Some(finished) = finished {
                     events.push(Event::Step(finished));
                 }
-                events.extend(prompt.settle_tools().into_iter().map(Event::Step));
+                events.extend(
+                    prompt
+                        .settle_tools(self.catalog.is_some())
+                        .into_iter()
+                        .map(Event::Step),
+                );
                 events.push(Event::Result {
                     result,
                     diagnostic: refusal,
@@ -1678,7 +1852,7 @@ fn titled_tool(title: &str) -> &str {
     }
 }
 
-fn tool_step(index: i64, call: &Value, native: bool) -> Value {
+fn tool_step(index: i64, call: &Value, native: bool, catalog: bool) -> Value {
     let input = &call["rawInput"];
     let name = match text(call, "name") {
         "" if !text(input, "ServerName").is_empty() => "call_mcp_tool",
@@ -1738,7 +1912,11 @@ fn tool_step(index: i64, call: &Value, native: bool) -> Value {
         _ => "ACTIVE",
     };
     let error = if state == "CANCELLED" {
-        let message = "Antigravity ended this tool before confirming its result.";
+        let message = if catalog {
+            "The ACP agent ended this tool before confirming its result."
+        } else {
+            "Antigravity ended this tool before confirming its result."
+        };
         if name == "run_command" {
             output = match output.as_str().filter(|output| !output.is_empty()) {
                 Some(output) => format!("{output}\n\n{message}").into(),
@@ -1982,7 +2160,7 @@ mod tests {
             "kind": "execute", "status": "failed", "title": "cat docs; false",
             "rawOutput": { "output": "Example: EDQUOT" },
         });
-        let step = tool_step(1, &call, true);
+        let step = tool_step(1, &call, true, false);
         assert_eq!(step["tool_info"]["output"], "Example: EDQUOT");
         assert!(step["tool_info"]["error"].is_null());
     }

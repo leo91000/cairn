@@ -176,6 +176,23 @@ class ComposerStateTest {
         posts("/chats/$CREATED/messages").map { it["id"]!!.jsonPrimitive.content }
 
     @Test
+    fun acpDraftNeverMovesAnInstanceAcrossAgents() {
+        val composer =
+            ComposerState(ChatDraft(text = "Keep this", model = "work/pro", provider = ACP))
+        assertTrue(composer.incompatibleAcpChoice("codex", "fast"))
+        assertTrue(composer.incompatibleAcpChoice(ACP, "personal/fast"))
+        assertFalse(composer.incompatibleAcpChoice(ACP, "work/fast"))
+        val primary = newAgent().copy(provider = ACP, model = "work/fast")
+        val secondary =
+            primary.copy(id = java.util.UUID.randomUUID().toString(), model = "personal/fast")
+        composer.agent = primary.id
+        composer.changeAgent(secondary.id, listOf(primary, secondary))
+        assertEquals("", composer.model)
+        assertEquals("", composer.provider)
+        assertEquals("Keep this", composer.text)
+    }
+
+    @Test
     fun `a chosen model follows the agent only within its coding agent`() {
         val (first, second, claude) = List(3) { java.util.UUID.randomUUID().toString() }
         fun agent(id: String, provider: String) =

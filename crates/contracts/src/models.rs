@@ -78,7 +78,7 @@ pub struct ModelCatalog {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListModelsInput {
     #[serde(default)]
-    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity|acp)$"))]
     pub provider: AgentProvider,
     /// Return connection availability without querying the model inventory.
     #[serde(default, skip_serializing_if = "Option::is_none")]

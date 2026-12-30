@@ -3585,7 +3585,14 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
             .write_runner_plan(&workspace, &runner, &placement, None, chat.clone(), &launch)
             .await
             .unwrap();
-        assert_eq!(offered().await, !disabled, "first turn of {provider:?}");
+        // ACP only supports VM placement. Even a synthetic native plan must
+        // not advertise the host GPU through its MCP browser configuration.
+        let supports_native = provider != Provider::Acp;
+        assert_eq!(
+            offered().await,
+            supports_native && !disabled,
+            "first turn of {provider:?}"
+        );
 
         // A later turn reuses the environment and follows the switch as it is now.
         service
@@ -3615,7 +3622,11 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
             )
             .await
             .unwrap_err();
-        assert_eq!(offered().await, disabled, "retained turn of {provider:?}");
+        assert_eq!(
+            offered().await,
+            supports_native && disabled,
+            "retained turn of {provider:?}"
+        );
     }
     service.shutdown.cancel();
 }

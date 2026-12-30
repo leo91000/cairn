@@ -13,7 +13,7 @@ data class CodingAgentOptions(
 ) {
     init {
         provider?.let {
-            require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
+            require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(it))
         }
     }
 }

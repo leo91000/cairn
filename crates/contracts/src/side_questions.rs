@@ -53,7 +53,7 @@ pub struct ChatSideQuestion {
     #[ts(optional = nullable)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     pub provider: Option<AgentProvider>,
     #[schemars(with = "String", pattern("^(pending|answered|failed|cancelled)$"))]

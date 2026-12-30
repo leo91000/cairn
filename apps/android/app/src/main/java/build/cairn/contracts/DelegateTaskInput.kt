@@ -33,7 +33,7 @@ data class DelegateTaskInput(
             require(Regex("^(?:[\\w./:\\[\\]-]*|[\\w-]+/[\\w./:\\[\\]@+-]+)\$").containsMatchIn(it))
         }
         provider?.let {
-            require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
+            require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(it))
         }
         reasoning?.let { require(Regex("^(?:[a-z][a-z0-9_-]*)?\$").containsMatchIn(it)) }
         requestId?.let { java.util.UUID.fromString(it) }

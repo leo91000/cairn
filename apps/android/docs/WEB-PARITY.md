@@ -15,6 +15,23 @@ branch button in the Fil header. Native bottom sheets and filter chips replace
 the web dialogs and checkboxes. Both clients read reminders while visible.
 No background notification permission is needed.
 
+## ACP instances (2026-12-29)
+
+On both platforms, owners can search Connections for the installation's approved ACP profiles.
+The owner names an instance, reviews its distribution and compatibility, then
+prepares it with a dedicated API key. Replacing a key preserves the profile.
+Android uses a scrollable sheet with radio buttons. A change of profile clears
+the key. The search stays local to the loaded list. Both apps show Kiro and
+other qualification-only profiles as unavailable and disable key submission.
+
+Both editors require an explicit instance and model, Firecracker on Linux
+x86-64 and YOLO access. They show matching machines within the agent’s grants.
+Each conversation can select another model within that instance. Messages sent
+during a reply wait in the queue. Neither app offers engine switching, steering,
+Plan, side questions, compaction, native settings or fallback for ACP.
+Existing connection, agent and conversation analytics use the provider code
+`acp` and omit profile names, models, instance IDs and credentials.
+
 ## Private browser requests and draft protection (2026-12-29)
 
 Both clients replace likely credentials with numbered markers before storing a

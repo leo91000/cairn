@@ -15,6 +15,7 @@ fn provider_name(provider: AgentProvider) -> &'static str {
         AgentProvider::Claude => "claude",
         AgentProvider::Opencode => "opencode",
         AgentProvider::Antigravity => "antigravity",
+        AgentProvider::Acp => "acp",
     }
 }
 

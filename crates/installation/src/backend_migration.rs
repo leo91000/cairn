@@ -79,6 +79,11 @@ pub(crate) fn prospective(
     agent: &Value,
     origin: &Origin,
 ) -> Result<Value> {
+    if run["snapshot"]["agent"]["provider"] == "acp" && backend(agent) != "firecracker" {
+        return Err(Error::conflict(
+            "An ACP conversation must stay in a Firecracker microVM.",
+        ));
+    }
     check_access(run, agent)?;
     let mut proposed = run.clone();
     proposed["snapshot"]["agent"] = agent.clone();
@@ -184,6 +189,7 @@ fn allowed(db: &Db<'_>, proposed: &Value, node: &Value) -> Result<bool> {
         "Agent not found",
     )?;
     Ok(node["revoked"] != true
+        && crate::coding_agent::catalog::compatible_node(proposed, node)
         && node["capabilities"]["backend"] == backend(&proposed["snapshot"]["agent"])
         && nodes::agent_allows(&agent, text(node, "id"))
         && (!policy::node_native(node) || policy::allows(db, proposed, node)?))
