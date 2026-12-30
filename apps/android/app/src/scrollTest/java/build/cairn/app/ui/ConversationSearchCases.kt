@@ -294,7 +294,7 @@ abstract class ConversationSearchCases {
         val save = compose.onNodeWithTag("group-edit-confirm")
         for ((label, kind) in listOf("Créer un groupe" to "create", "Renommer" to "rename")) {
             waitFor(hasText(label))
-            compose.onNodeWithText(label).performScrollTo().performClick()
+            compose.onNodeWithText(label).assertIsDisplayed().performClick()
             waitFor(hasTestTag("group-name"))
             val name = kind.first().toString().repeat(79) + "🚀"
             editor.performTextReplacement(name + "X")
