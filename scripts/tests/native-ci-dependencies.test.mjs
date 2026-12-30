@@ -72,6 +72,7 @@ async function executeSetup(fault = '', {
   workSeconds: faultWorkSeconds,
   interruptSignal,
   interruptPhase = 'descendant',
+  minimumSignalDelayMs = 0,
   runnerEnvironment = '',
   mirrors,
 } = {}) {
@@ -260,7 +261,8 @@ exec ${realSetsid} "$@"
   const useDriver = fault || closeOutput || blockedOutput || throwingMarker
   const androidCommand = 'node scripts/ci/install-native-ci-dependencies.mjs --profile android-network'
   const command = interruptSignal || unsupportedProfile || useDriver ? process.execPath : '/bin/bash'
-  const args = (interruptSignal && interruptPhase === 'descendant') || unsupportedProfile
+  const interruptPublicCli = interruptSignal && interruptPhase === 'descendant'
+  const args = interruptPublicCli || unsupportedProfile
     ? [fileURLToPath(new URL('scripts/ci/install-native-ci-dependencies.mjs', root)), '--profile', profile]
     : useDriver
       ? ['--input-type=module', '-e', driver]
@@ -276,16 +278,6 @@ exec ${realSetsid} "$@"
   const readCalls = () => readFileSync(history, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
   let liveAtPublicExit
   child.on('exit', () => liveAtPublicExit = liveFixturePids(readCalls()))
-  let signalSent = false
-  const interruptAtAdmission = interruptSignal && interruptPhase === 'apt-start'
-  const signalTimer = interruptSignal && !interruptAtAdmission
-    ? setInterval(() => {
-        if (!signalSent && readFileSync(history, 'utf8').includes(`"phase":"${interruptPhase}"`)) {
-          signalSent = true
-          child.kill(interruptSignal)
-        }
-      }, 10)
-    : undefined
 
   function killFixtureProcesses() {
     for (const line of readFileSync(history, 'utf8').trim().split('\n').filter(Boolean)) {
@@ -310,6 +302,25 @@ exec ${realSetsid} "$@"
 
     killFixtureProcesses()
   }, 2000)
+
+  let signalSent = false
+  const interruptAtAdmission = interruptSignal && interruptPhase === 'apt-start'
+  const signalTimer = interruptSignal && !interruptAtAdmission
+    ? setInterval(() => {
+        if (performance.now() - started < minimumSignalDelayMs)
+          return
+        if (!readFileSync(history, 'utf8').includes(`"phase":"${interruptPhase}"`))
+          return
+
+        clearInterval(signalTimer)
+        signalSent = child.kill(interruptSignal)
+
+        // The real CLI keeps its production TERM grace. Give cleanup its own
+        // two-second watchdog once the public interrupt has been sent.
+        if (interruptPublicCli && signalSent)
+          timer.refresh()
+      }, 10)
+    : undefined
 
   let installStarted
   child.stdout.on('data', (bytes) => {
@@ -674,12 +685,20 @@ describe('native CI dependency setup', () => {
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
   })
 
-  it.each([['SIGINT', 130], ['SIGTERM', 143]])('finishes privileged cleanup before public %s exit', async (interruptSignal, code) => {
-    const result = await executeSetup('hard-stall', { interruptSignal })
+  // The CLI gives a stalled APT group one second to stop. Model a late
+  // interrupt from launch so a slow startup counts toward the delay.
+  it.each([
+    ['SIGINT', 130, 0],
+    ['SIGTERM', 143, 0],
+    ['SIGTERM', 143, 1200],
+  ])('finishes privileged cleanup before public %s exit (code %i, minimum time before signal %i ms)', async (interruptSignal, code, minimumSignalDelayMs) => {
+    const result = await executeSetup('hard-stall', { interruptSignal, minimumSignalDelayMs })
     expect(result.signalSent).toBe(true)
     expect(result.harnessKilled).toBe(false)
     expect(result.status).toBe(code)
     expect(result.signal).toBeNull()
+    expect(result.calls.filter(call => call.phase === 'descendant')).toHaveLength(1)
+    expect(result.output).not.toContain('event=cleanup-unknown')
     expect(result.liveAtPublicExit).toEqual([])
     expect(result.survivingFixturePids).toEqual([])
     expect(result.calls.filter(call => call.phase === 'install')).toHaveLength(0)
