@@ -329,9 +329,12 @@ impl Execution<'_> {
         if !native && launch.wait_input.is_none() {
             let publication = workspace.authorization.clone();
             let turn = turn.clone();
+            let review_chat = self.id.clone();
+            let review_attempt = self.attempt_id.clone();
             self.checkpoint
                 .decide(move |c, db| {
                     publication.authorize_in(db)?;
+                    crate::review::claimed(db, &review_chat, &review_attempt)?;
                     c.record_launch(turn);
                     Ok(())
                 })
@@ -529,6 +532,7 @@ impl Execution<'_> {
                                 let authorization = authorization.clone();
                                 let turn = turn.clone();
                                 let controller_turn = delivery.turn.clone();
+                                let review_attempt = self.attempt_id.clone();
                                 let wait_input = wait_input.clone();
                                 let run_id = self.id.clone();
                                 self.checkpoint
@@ -555,6 +559,7 @@ impl Execution<'_> {
                                             )?;
                                             wait_input.authorize(db, &run)?;
                                         }
+                                        crate::review::claimed(db, &run_id, &review_attempt)?;
                                         if native {
                                             c.record_native_dispatch(
                                                 turn,
@@ -739,6 +744,7 @@ impl Execution<'_> {
         };
         if let Some(error) = refusal {
             let id = self.id.clone();
+            let review_attempt = self.attempt_id.clone();
             let has_session = self.run["sessionId"].is_string();
             let revision = self.admission_revision.clone();
             let unsent_wait = delivery.claimed && wait_input.is_some() && !delivery.attempted;
@@ -748,6 +754,7 @@ impl Execution<'_> {
                 && matches!(delivery.waiting, Some(NativeResume::Preparing { .. }));
             self.checkpoint
                 .decide(move |c, db| {
+                    crate::review::unstarted(db, &id, &review_attempt)?;
                     if unsent_wait {
                         owner.rollback_unsent_wait_launch(
                             db,
@@ -897,6 +904,7 @@ impl Execution<'_> {
             &workspace.mcp,
             resume,
         )?;
+        crate::review::prepare(s, &self.id, &mut chat).await?;
         chat["runId"] = self.id.clone().into();
         chat["attemptId"] = self.attempt_id.clone().into();
         if let Some(history) = self
@@ -1557,6 +1565,7 @@ impl Execution<'_> {
                             )));
                         }
                     }
+                    crate::review::claimed(db, &run_id, &execution_id)?;
                     if let Some(native) = admission.as_ref().filter(|native| native.replacement) {
                         c.record_native_dispatch(launched_turn, turn, native.recovery_deadline);
                     } else {
@@ -1909,6 +1918,7 @@ impl Execution<'_> {
                     return Err(Error::conflict("Execution changed before launch rollback."));
                 }
 
+                crate::review::unstarted(db, &id, &execution)?;
                 if attempt.antigravity_adapter {
                     saved.restore_unstarted_antigravity_stop(
                         db,

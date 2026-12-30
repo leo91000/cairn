@@ -14,8 +14,8 @@ fn rehearsal_reports_a_current_copy() {
     assert_eq!(
         store_migration::upgrade_copy(copy.path()).unwrap(),
         json!({
-            "versionBefore": 54,
-            "versionAfter": 54,
+            "versionBefore": 55,
+            "versionAfter": 55,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -32,7 +32,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [49, 50, 51, 52, 53, 54, 55] {
+    for version in [49, 50, 51, 52, 53, 54, 55, 56] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);
@@ -90,6 +90,37 @@ fn populate_previous_release(db: &Connection) {
     .unwrap();
 }
 
+fn populate_review(db: &Connection) {
+    db.execute_batch(
+        r#"INSERT INTO projects(id,name,path,source_mode,base_branch,description,origin,revision,created_at,updated_at)
+           VALUES('project','Example','/example','local','main','','','p1',10,20);
+           INSERT INTO review_revisions VALUES('r1','chat','project','p1','turn','{"turn":"z"}');
+           INSERT INTO review_files VALUES('r1','main.rs','fp','patch','{}','[{"text":"new"}]');
+           INSERT INTO review_marks VALUES('chat','project','reader','fp','patch');
+           INSERT INTO review_batches VALUES('chat','project','p1','turn','reader','v1',NULL,'[{"body":"Clarify"}]','[]');
+           INSERT INTO review_baselines VALUES('chat','project','p1','z','snapshot','digest');"#,
+    )
+    .unwrap();
+}
+
+fn review_data(db: &Connection) -> Vec<Value> {
+    db.query_row(
+        "SELECT r.*,f.*,m.*,b.*,s.*
+         FROM review_revisions r
+         JOIN review_files f USING(revision)
+         JOIN review_marks m USING(chat,project,fingerprint)
+         JOIN review_batches b USING(chat,project,project_revision,kind,account)
+         JOIN review_baselines s USING(chat,project,project_revision)",
+        [],
+        |row| {
+            (0..row.as_ref().column_count())
+                .map(|i| row.get(i))
+                .collect()
+        },
+    )
+    .unwrap()
+}
+
 /// Compare every stored field, including nullable columns and hidden rowids.
 /// Use the conversation reader's ordering for messages with tied timestamps.
 fn linked_messages(db: &Connection) -> Vec<Vec<Value>> {
@@ -122,6 +153,7 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
         (51, "DROP TABLE plugin_hook_samples;"),
         (52, ""),
         (53, ""),
+        (54, ""),
     ] {
         let copy = tempfile::tempdir().unwrap();
         let store = Store::open(copy.path()).unwrap();
@@ -139,6 +171,13 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
              ALTER TABLE account_snoozes DROP COLUMN wake_on;",
         )
         .unwrap();
+        if version < 54 {
+            db.execute_batch(
+                "DROP TABLE review_baselines; DROP TABLE review_files; DROP TABLE review_batches;
+                 DROP TABLE review_marks; DROP TABLE review_revisions;",
+            )
+            .unwrap();
+        }
         db.execute_batch(missing).unwrap();
         db.execute(
             "INSERT INTO account_snoozes VALUES('reader',?1,10,20)",
@@ -146,7 +185,7 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
         )
         .unwrap();
         if version < 53 {
-            // Recreate the previous release's exact provider checks on this disposable copy.
+            // Recreate the pre-ACP provider checks on this disposable copy.
             db.execute_batch("PRAGMA writable_schema=ON;").unwrap();
             db.execute(
                 "UPDATE sqlite_schema SET sql=replace(sql, ?1, ?2) WHERE type='table'",
@@ -158,6 +197,20 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
         db.pragma_update(None, "user_version", version).unwrap();
         assert_ne!(schema(&db), fresh);
         populate_previous_release(&db);
+        if version >= 53 {
+            db.execute_batch(
+                "UPDATE agents SET provider='acp';
+                 UPDATE coding_agent_accounts SET provider='acp';
+                 UPDATE account_leases SET provider='acp';
+                 UPDATE conversation_executions SET provider='acp',account_required='acp';
+                 UPDATE chat_messages SET provider='acp';",
+            )
+            .unwrap();
+        }
+        let review = (version == 54).then(|| {
+            populate_review(&db);
+            review_data(&db)
+        });
         let before = linked_messages(&db);
         assert_eq!(before.len(), 2);
         drop(db);
@@ -166,7 +219,7 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
             store_migration::upgrade_copy(copy.path()).unwrap(),
             json!({
                 "versionBefore": version,
-                "versionAfter": 54,
+                "versionAfter": 55,
                 "quickCheck": "ok",
                 "foreignKeyCheck": "ok",
             })
@@ -182,6 +235,9 @@ async fn older_copies_gain_the_missing_tables_and_keep_their_data() {
             .exists([])
             .unwrap()
         );
+        if let Some(review) = review {
+            assert_eq!(review_data(&db), review);
+        }
         let after = linked_messages(&db);
         assert_eq!(after, before, "upgrading schema {version}");
         assert_eq!(

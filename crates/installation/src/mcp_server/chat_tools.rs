@@ -518,6 +518,9 @@ pub(crate) async fn invoke(
             ChatOperationId::UpdateChatFollowup
             | ChatOperationId::SendChatMessage
             | ChatOperationId::ResolveChatDelivery
+            | ChatOperationId::ReadChatReview
+            | ChatOperationId::SendChatReview
+            | ChatOperationId::UpdateChatReview
             | ChatOperationId::AskChatSideQuestion
             | ChatOperationId::EditChatMessage
             | ChatOperationId::AnswerChatQuestion
@@ -589,6 +592,7 @@ pub(crate) async fn invoke(
             s.switch_chat_coding_agent_live(args, authorize).await
         }
         ChatOperationId::SearchChats
+        | ChatOperationId::ReadChatReview
         | ChatOperationId::ListChats
         | ChatOperationId::GetChat
         | ChatOperationId::ListChatQuestions
@@ -613,6 +617,9 @@ pub(crate) async fn invoke(
                                 serde_json::from_value(args)?,
                                 reader.as_deref(),
                             )?)?
+                        }
+                        ChatOperationId::ReadChatReview => {
+                            crate::review::read(db, &args, reader.as_deref())?
                         }
                         ChatOperationId::ListChats => list(db, &args, reader.as_deref())?,
                         ChatOperationId::GetChat => detail(db, &args, reader.as_deref())?,
@@ -817,6 +824,8 @@ pub(crate) async fn invoke(
         }
         ChatOperationId::ForkChat
         | ChatOperationId::CreateChat
+        | ChatOperationId::UpdateChatReview
+        | ChatOperationId::SendChatReview
         | ChatOperationId::SendChatMessage
         | ChatOperationId::EditChatMessage
         | ChatOperationId::ResolveChatDelivery
@@ -828,6 +837,7 @@ pub(crate) async fn invoke(
                 } else if matches!(
                     operation,
                     ChatOperationId::SendChatMessage
+                        | ChatOperationId::SendChatReview
                         | ChatOperationId::EditChatMessage
                         | ChatOperationId::ResolveChatDelivery
                 ) {
@@ -842,6 +852,12 @@ pub(crate) async fn invoke(
                     match operation {
                         ChatOperationId::ForkChat => chats::fork(db, &args, &origin),
                         ChatOperationId::CreateChat => chats::create_as(db, args, &origin),
+                        ChatOperationId::UpdateChatReview | ChatOperationId::SendChatReview => {
+                            let account = reader.as_deref().ok_or_else(|| {
+                                Error::forbidden("Personal review requires a Cairn account.")
+                            })?;
+                            crate::review::update(db, &args, account, &origin)
+                        }
                         ChatOperationId::SendChatMessage => chats::send_with_delivery(
                             db,
                             id,

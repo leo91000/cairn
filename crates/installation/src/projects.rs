@@ -113,6 +113,7 @@ impl Db<'_> {
                     "This project was changed elsewhere. Reload it before saving.",
                 ));
             }
+            crate::review::project_updated(self, &current, project)?;
             self.0.prepare_cached("UPDATE projects SET name=?2,path=?3,source_mode=?4,base_branch=?5,description=?6,origin=?7,source_plugin_id=?8,source_name=?9,source_instance_id=?10,source_item_id=?11,revision=?12,created_at=?13,updated_at=?14 WHERE id=?1")?.execute(values)?;
         } else {
             self.0

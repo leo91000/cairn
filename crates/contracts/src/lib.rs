@@ -384,10 +384,12 @@ mod chat_resources;
 mod conversations;
 mod hook_rules;
 mod questions;
+mod review;
 mod side_questions;
 mod skills;
 
 pub use questions::*;
+pub use review::*;
 pub use side_questions::*;
 
 pub use chat_resources::*;

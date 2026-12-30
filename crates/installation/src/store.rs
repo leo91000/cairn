@@ -40,7 +40,7 @@ const READERS: usize = 4;
 
 /// The schema this release writes. To change it, bump this version and extend the
 /// upgrade in the transaction of `Store::open`.
-pub(crate) const DATABASE_VERSION: i64 = 54;
+pub(crate) const DATABASE_VERSION: i64 = 55;
 
 /// The oldest schema this release opens, upgrading it in place: the last release's.
 const OLDEST_VERSION: i64 = 50;
@@ -206,6 +206,9 @@ impl Store {
                 if version < 53 {
                     add_acp_provider(&tx)?;
                 }
+                if version < 54 {
+                    tx.execute_batch(crate::review::SCHEMA)?;
+                }
                 tx.execute_batch(crate::organizer::SCHEMA)?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             } else if version != DATABASE_VERSION {
@@ -272,6 +275,7 @@ CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'
                 tx.execute_batch(crate::agent_administration::SCHEMA)?;
                 tx.execute_batch(include_str!("wait_history_authority.sql"))?;
                 tx.execute_batch(crate::chats::goals::SCHEMA)?;
+                tx.execute_batch(crate::review::SCHEMA)?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             }
             tx.commit()?;

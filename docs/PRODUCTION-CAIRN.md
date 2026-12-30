@@ -53,17 +53,18 @@ work and update separately through their existing host supervisor.
 
 ## Data-preserving upgrades
 
-New installations create schema 54. The manager upgrades schemas 50 through
-53 at startup in one transaction. It adds personal groups and a nullable
+New installations create schema 55. The manager upgrades schemas 50 through
+54 at startup in one transaction. Schema 55 adds personal groups and a nullable
 reminder condition, and scans existing events to index plan positions.
-Upgrades from schemas 50 through 52 also add any missing tables for conversation
-goals and rule samples. To allow [ACP instances](ACP.md), those upgrades copy
+Schema 54 adds the tables for code review. Earlier steps add any missing tables
+for conversation goals and rule samples. To allow [ACP instances](ACP.md),
+upgrades from versions below 53 also copy
 and rebuild `agents`, `coding_agent_accounts`, `account_leases`,
 `conversation_executions` and `chat_messages`, restoring indexes and triggers.
 This applies even to installations that never use ACP.
 Allow free space and startup time for table copies, rebuilt indexes and WAL
 growth. Rehearse on a copy to estimate the peak space for your installation.
-An older manager cannot open schema 54.
+An older manager cannot open schema 55.
 
 The manager refuses other schema versions without changing the database.
 To upgrade a database on schemas

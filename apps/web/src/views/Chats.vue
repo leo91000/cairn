@@ -15,6 +15,7 @@ import type { CachedHistory } from '../history-cache'
 import type { ResumeReasoningIntent } from '../speeds'
 import {
   computed,
+  defineAsyncComponent,
   inject,
   nextTick,
   onBeforeUnmount,
@@ -143,6 +144,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  FileCode,
   GitFork,
   Hourglass,
   Info,
@@ -364,6 +366,8 @@ const deletingConversation = ref<ChatDetail>()
 const deletionOpener = ref<HTMLElement>()
 const showLive = ref(false)
 const sharing = ref(false)
+const ConversationReview = defineAsyncComponent(() => import('../components/ConversationReview.vue'))
+const reviewing = ref(false)
 // The message a fork was asked from; null forks the whole conversation.
 const forking = ref<{ from: number | null }>()
 const forkSources = computed(() => {
@@ -1821,6 +1825,17 @@ const conversationActions = computed(() => {
     })
   }
 
+  if (chat && !inactive.value && !readOnly.value) {
+    actions.push({
+      id: 'review',
+      label: 'Review changes',
+      hint: 'Compare files and send comments to the agent',
+      icon: FileCode,
+      dialog: true,
+      run: () => { reviewing.value = true },
+    })
+  }
+
   // Everyone may hold or stop the work; only people with access to the agent start it again. After a
   // stop or a failure that holds nothing, the next message does: resuming would run that turn again.
   if (chat && !inactive.value) {
@@ -2326,6 +2341,7 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   resetConversationTools()
   showLive.value = false
   sharing.value = false
+  reviewing.value = false
   forking.value = undefined
   renaming.value = false
   deletingConversation.value = undefined
@@ -2411,6 +2427,13 @@ function key(event: KeyboardEvent) {
     :key="detail.id"
     :chat-id="detail.id"
     @close="sharing = false"
+  />
+  <ConversationReview
+    v-if="reviewing && detail && !readOnly && !inactive"
+    :key="JSON.stringify([state.installationId, state.accountId, detail.id])"
+    :chat="detail"
+    :timeline="timeline"
+    @close="reviewing = false"
   />
   <ConversationFork
     v-if="forking && detail"
