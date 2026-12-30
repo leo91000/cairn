@@ -1323,6 +1323,23 @@ class Capture(unittest.TestCase):
         self.assertEqual(previous["files"], view["files"])
         self.assertEqual(previous["warnings"], view["warnings"])
 
+    def test_interactive_autosquash_preserves_previous_imports(self):
+        self.prepare_divergent_topic()
+        self.before()
+        self.write("b.txt", "first\n")
+        self.commit("Local work")
+        self.write("b.txt", "second\n")
+        self.commit("fixup! Local work")
+        self.git("rebase", "main")
+        previous = self.after("progress")
+        self.assertEqual(["b.txt"], [f["path"] for f in previous["files"]])
+        self.env["GIT_SEQUENCE_EDITOR"] = "/bin/true"
+        self.git("rebase", "-i", "--autosquash", "main")
+        self.assertEqual("2", self.git("rev-list", "--count", "main..HEAD"))
+        view = self.after()
+        self.assertEqual(previous["files"], view["files"])
+        self.assertEqual(previous["warnings"], view["warnings"])
+
     def test_two_fast_forwards_exclude_both_imports(self):
         first = self.prepare_two_imports()
         self.git("merge", "--ff-only", first)

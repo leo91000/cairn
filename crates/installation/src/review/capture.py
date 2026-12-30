@@ -1028,19 +1028,32 @@ def rebased_tip(action, target, result, branches):
     if not ref.startswith(b"refs/heads/") or len(ref) > 1024:
         raise Unavailable
     git("check-ref-format", ref)
-    expected = command + b" (finish): " + ref + b" onto " + target.encode()
-    previous = {entries[index + 1][0] for entries in branches.values()
-                for index, event in entries.items()
-                if event == (result, expected, ref) and index + 1 in entries}
+    prefix = command + b" (finish): " + ref + b" onto "
+    previous = {(entries[index + 1][0], message[len(prefix):])
+                for entries in branches.values()
+                for index, (sha, message, name) in entries.items()
+                if sha == result and name == ref and message.startswith(prefix)
+                and index + 1 in entries}
     if not previous:
         # A busy repository can evict an active branch from the shared
         # window. Retain the bounded lookup of the original validated ref.
         entries = list(history(ref))
-        previous = {older[0] for event, older in zip(entries, entries[1:])
-                    if event == (result, expected)}
+        previous = {(older[0], message[len(prefix):])
+                    for (sha, message), older in zip(entries, entries[1:])
+                    if sha == result and message.startswith(prefix)}
     if len(previous) != 1:
         raise Unavailable
-    return previous.pop()
+    topic, raw = previous.pop()
+    onto = raw.decode("ascii", "replace")
+    if not OID.fullmatch(onto):
+        raise Unavailable
+    # Interactive replay can skip a common prefix. HEAD then starts at
+    # the last retained commit, even if a fixup rewrites it. Verify the
+    # branch's actual destination and the retained part of the old topic.
+    if (onto != target and (merge_base(onto, target) != onto
+                            or merge_base(topic, target) != target)):
+        raise Unavailable
+    return topic, onto
 
 
 def unpaired_rebase(target, previous, replay, parents, head):
@@ -1378,9 +1391,9 @@ def import_parents(start, head, log, pending, events, deadline, final, warnings,
                 if begin == index + 1 and log[begin + 1][0] == target == sha and sha in paths:
                     rebasing = None
                     continue
+                topic, target = rebased_tip(action, target, sha, branches)
                 if merge_base(sha, target) != target:
                     raise Unavailable
-                topic = rebased_tip(action, target, sha, branches)
                 paths.setdefault(topic, BranchHistory(topic, {}))
                 paths[sha] = integrated_imports(paths, topic, target, sha, rebase=True)
                 rebasing = None
