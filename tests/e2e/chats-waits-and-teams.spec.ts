@@ -491,8 +491,7 @@ test('a phone panel can open the second delegated task directly', async ({ page,
   const parent = await workspace.api('/api/chats', 'POST', {})
   const first = await workspace.api('/api/chats', 'POST', {})
   const second = await workspace.api('/api/chats', 'POST', {})
-  await workspace.api(`/api/chats/${parent.id}/messages`, 'POST', { id: randomUUID(), text: 'Start both reviews.' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${parent.id}`)).execution?.status).toBe('succeeded')
+  await sendMessageAndWaitForSuccess(workspace, parent.id, 'Start both reviews.')
 
   try {
     for (const [child, title] of [[first, 'Keyboard review'], [second, 'Panel review']] as const) {
