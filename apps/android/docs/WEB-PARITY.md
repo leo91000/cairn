@@ -1033,6 +1033,30 @@ account to reconnect in **À traiter**, Android opens **Connexions** for the
 owner and the conversation for a member, whereas web opens the conversation in
 both cases.
 
+## Conversation search and organization
+
+Web opens a dialog from the Fil. Android uses the header’s search screen.
+Both show local title matches immediately and fetch passages by project,
+agent, personal group and source. Quoted phrases match consecutive words
+with whitespace folded. Matching ignores case and preserves accents.
+Opening an occurrence rechecks the exact revision and highlights its text in
+a separate reader. Previous and next move between results, including multiple
+matches in one reply. New activity leaves the reading position stable.
+Only an explicit read or joining the latest conversation acknowledges activity.
+
+With an empty query, use the same screen to organize conversations across
+projects. Both clients support creating, renaming and deleting personal groups,
+changing multiple memberships, filtering the queue by attention, unread or
+snoozed state, and ordering it by priority, date or title. Membership edits keep
+the current filters. On Android, a pending membership edit also leaves a newer
+selection or an open passage intact. Both clients lock the group editor while
+saving and keep the draft available for retry on failure. Android uses native
+selection controls and the date and time pickers. After marking a single
+conversation read, snoozing it or lifting its snooze, the next row is selected.
+A snooze can end at new activity, when human attention is needed, or when an
+existing quota wait ends. A deadline still applies in every case. Deleting a
+group keeps its conversations.
+
 ## Schedules and Fil (ADR-0094)
 
 Web and Android open **Programmer un agent** (“Schedule an agent”) from Rules.

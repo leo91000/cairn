@@ -462,6 +462,9 @@ fn guarded_resume_input(input: &Value, id: &str) -> Result<Value> {
 async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let confirmed = input.body["confirm"] == true;
     let result = match route {
+        ("POST", ["chats", "search"]) => {
+            chat_command(s, input, "search_chats", input.body.clone()).await?
+        }
         ("GET", ["chats"]) => {
             if input.query.contains_key("view") {
                 return Err(Error::bad(
@@ -759,6 +762,7 @@ async fn settings_routes(
         ("GET", ["overview"]) => ("get_installation_overview", json!({})),
         ("GET", ["audit"]) => ("list_audit", json!({})),
         ("POST", ["reads"]) => ("mark_read", input.body.clone()),
+        ("POST", ["chats", "organize"]) => ("organize_chats", input.body.clone()),
         ("POST", ["snoozes"]) => ("snooze_chat", input.body.clone()),
         ("GET", ["settings", "conversations"]) => {
             return Ok(Some(

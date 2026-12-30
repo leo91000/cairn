@@ -264,6 +264,13 @@ impl Db<'_> {
         }
         let question_key:i64=self.0.prepare_cached("INSERT INTO chat_questions(id,chat_id,blocking,source,status,created_at,message_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocking=excluded.blocking,status=excluded.status,message_id=excluded.message_id WHERE chat_questions.chat_id=excluded.chat_id RETURNING key")?
             .query_row(params![q.id,q.chat_id,q.blocking,q.source,q.status.as_str(),q.created_at,q.message_id],|row|row.get(0))?;
+        if q.status == QuestionStatus::Pending
+            && existing
+                .as_ref()
+                .is_none_or(|old| old.status != QuestionStatus::Pending)
+        {
+            self.wake_snoozes(&q.chat_id, cairn_contracts::SnoozeTrigger::Attention)?;
+        }
         if let Some(existing) = existing {
             if existing.fields != q.fields
                 || existing.source != q.source

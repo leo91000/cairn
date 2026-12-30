@@ -18,6 +18,7 @@ import {
   rememberWorkingDraft,
   workspaceKeyboardDestination,
   workspaceKeyboardReturnParam,
+  workspaceLatestParam,
 } from './beacon-location'
 import { transferInstallationDrafts, transferParameter } from './draft-transfer'
 import { preloadQuietly, whenPageIdle } from './web-update'
@@ -69,11 +70,16 @@ export async function startConversationFromCentralAccount(text: string, keyboard
   return true
 }
 
-export function workspaceNavigationTarget(to: RouteLocationResolved, keyboard: boolean) {
-  if (keyboard && leavesCentralAccount(to.path)) {
+export function workspaceNavigationTarget(to: RouteLocationResolved, keyboard: boolean, joinLatest = false) {
+  if ((keyboard || joinLatest) && leavesCentralAccount(to.path)) {
+    const query = { ...to.query }
+    if (keyboard)
+      query[workspaceKeyboardReturnParam] = workspaceKeyboardDestination
+    if (joinLatest)
+      query[workspaceLatestParam] = '1'
     return {
       path: to.path,
-      query: { ...to.query, [workspaceKeyboardReturnParam]: workspaceKeyboardDestination },
+      query,
       hash: to.hash,
     }
   }

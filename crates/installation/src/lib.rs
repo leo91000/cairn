@@ -76,6 +76,7 @@ pub mod outcome;
 pub(crate) use cairn_installation_core::parallel;
 pub use cairn_installation_core::performance;
 
+mod organizer;
 pub(crate) mod platform;
 pub mod plugins;
 pub mod process;
@@ -90,6 +91,7 @@ pub mod relay;
 mod resume_selection;
 pub mod rpc;
 pub mod rules;
+mod search;
 
 pub(crate) use cairn_installation_core::run_limits;
 

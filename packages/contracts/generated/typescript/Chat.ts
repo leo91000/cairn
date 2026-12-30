@@ -20,6 +20,7 @@ import type { ConversationStatus } from './ConversationStatus'
 import type { EnvironmentExpirationCause } from './EnvironmentExpirationCause'
 import type { ExclusiveReservation } from './ExclusiveReservation'
 import type { SideQuestionUnavailable } from './SideQuestionUnavailable'
+import type { SnoozeTrigger } from './SnoozeTrigger'
 
 export interface Chat {
 /**
@@ -90,6 +91,7 @@ export interface Chat {
    * The calling account's snooze deadline, in epoch milliseconds, until it is acknowledged.
    */
   snoozedUntil?: number | null
+  snoozeTrigger?: SnoozeTrigger | null
   provider?: AgentProvider | null
   contextUsage?: ContextUsage | null
   compaction?: ChatCompaction | null

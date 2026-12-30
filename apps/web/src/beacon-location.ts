@@ -39,6 +39,7 @@ export function installationUrl(slug: string, path = '/') {
 export const workspaceReturnParam = 'cairn_workspace_return'
 export const workspaceKeyboardReturnParam = 'cairn_workspace_keyboard'
 export const workspaceKeyboardDestination = 'destination'
+export const workspaceLatestParam = 'cairn_join_latest'
 export const accountKeyboardFocusParam = 'cairn_account_focus'
 const workspaceReturnStoragePrefix = 'cairn-workspace-return:'
 let lastWorkspacePath = '/'

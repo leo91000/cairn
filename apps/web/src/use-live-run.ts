@@ -196,6 +196,8 @@ export interface LiveRunOptions {
    * shows at once; an outdated one says it is updating until the stream completes it.
    */
   current?: (saved: CachedHistory) => boolean
+  /** An explicit request to join the latest messages overrides a previously paused reader. */
+  joinLatest?: () => boolean
   /** The stream also carries the conversation list, so the tab needs no second stream. */
   list?: boolean
   /** Where the stream's state is saved, when another path names it better than the one opened. */
@@ -316,7 +318,8 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     let older = cached?.hasOlder ?? false
     // Counts history replacements: a page requested before one no longer joins the rows.
     let replacements = 0
-    position = cached?.position
+    // The stream and the rendered feed must agree on whether to skip a long backlog.
+    position = options.joinLatest?.() ? undefined : cached?.position
 
     // A saved window is already ordered for display. Index it only if the
     // stream changes the timeline or the reader requests another page.

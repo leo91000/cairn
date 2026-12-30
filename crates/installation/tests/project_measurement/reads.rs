@@ -173,6 +173,7 @@ impl StorageEntity for Aside {
         let db = Db(db);
         for n in 0..1000 {
             let snooze = StoredSnooze {
+                trigger: None,
                 finished_at: 1_761_800_000_000,
                 until: 1_761_886_400_000,
             };
@@ -237,6 +238,7 @@ impl StorageEntity for Aside {
 
     fn write(&self, db: &Db<'_>, _replacement: bool) {
         let snooze = StoredSnooze {
+            trigger: None,
             finished_at: self.finished_at,
             until: self.until,
         };
