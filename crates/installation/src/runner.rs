@@ -604,7 +604,9 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    // Exercise the real stop marker write without charging host fsync latency
+    // against the broker's one-second deadline in this receipt test.
+    #[tokio::test(start_paused = true)]
     async fn vm_failed_flush_survives_read_only_final_write_after_cleanup() {
         use crate::platform::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
@@ -652,13 +654,16 @@ mod tests {
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({ "StatusCode": 70, "FinalizationFailed": true })
         );
+        let stopped = broker.state_file(&id, "stopped");
         let mut request = authorized_post(format!("/runs/{id}"), Body::empty());
         *request.method_mut() = axum::http::Method::DELETE;
         let response = router(broker).oneshot(request).await.unwrap();
-        assert_eq!(response.status(), 200);
+        let status = response.status();
         let receipt = axum::body::to_bytes(response.into_body(), 1024)
             .await
             .unwrap();
+        assert_eq!(status, 200, "{receipt:?}");
+        assert!(stopped.is_file());
         assert_eq!(
             serde_json::from_slice::<Value>(&receipt).unwrap(),
             json!({ "StatusCode": 70, "FinalizationFailed": true })
