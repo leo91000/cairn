@@ -66,8 +66,16 @@ def workload_config_home():
     return config if os.path.isabs(config) else os.path.join(os.environ["HOME"], ".config")
 
 
-def workload_excludes():
-    local = git("config", "--null", "--get", "core.excludesFile", limit=4096, status=(0, 1))
+def workload_config_files():
+    # Git reads XDG first, then the legacy home file, then the repository.
+    for path in (os.path.join(workload_config_home(), "git", "config"),
+                 os.path.join(os.environ["HOME"], ".gitconfig")):
+        if os.path.isfile(path):
+            yield path
+
+
+def workload_path(key):
+    local = git("config", "--null", "--get", key, limit=4096, status=(0, 1))
     if local:
         # Expand only this specific local value. A non-home path already
         # applies directly through Git's own repository configuration.
@@ -80,18 +88,37 @@ def workload_excludes():
     # Read just this path, with Git's include and tilde handling. The legacy
     # home file takes precedence over XDG, and repository settings win over
     # both. An invalid optional global file must not disable standard ignores.
-    for path in (os.path.join(os.environ["HOME"], ".gitconfig"),
-                 os.path.join(workload_config_home(), "git", "config")):
-        if not os.path.isfile(path):
-            continue
+    for path in reversed(list(workload_config_files())):
         value = git("config", "--file", path, "--includes", "--type=path", "--null",
-                    "--get", "core.excludesFile", limit=4096, status=(0, 1, 128))
+                    "--get", key, limit=4096, status=(0, 1, 128))
         if not value:
             continue
         if not value.endswith(b"\0") or b"\0" in value[:-1]:
             raise Unavailable
         return value[:-1]
     return None
+
+
+@functools.cache
+def attributes_file():
+    return workload_path("core.attributesFile")
+
+
+@functools.cache
+def checkout_flags():
+    # Query only settings interpreted here. Do not pass config files,
+    # arbitrary driver settings, filters or commands to checkout operations.
+    pattern = r"^(core\.(autocrlf|filemode|symlinks)|diff\..*\.binary)$"
+    flags = {}
+    for path in [*workload_config_files(), None]:
+        options = ["--file", path, "--includes"] if path else []
+        raw = git("config", *options, "--null", "--type=bool-or-str", "--get-regexp", pattern,
+                  status=(0, 1, 128) if path else (0, 1))
+        for record in raw.split(b"\0"):
+            if record:
+                key, _, value = record.partition(b"\n")
+                flags[key] = value.lower()
+    return flags
 
 
 def git(*args, limit=4 * MIB, cwd=None, descriptors=(), status=(0,)):
@@ -101,13 +128,15 @@ def git(*args, limit=4 * MIB, cwd=None, descriptors=(), status=(0,)):
     environment = GIT_ENV
     if args[:2] == ("config", "--file"):
         environment = dict(GIT_ENV, HOME=os.environ["HOME"], XDG_CONFIG_HOME=workload_config_home())
-    elif args[0] == "ls-files":
-        # Never pass the global configuration to the checkout. Only this
-        # listing gets the excludes path or the default XDG git/ignore.
+    elif args[0] in ("ls-files", "check-attr"):
+        # Only the relevant path (or its XDG default) goes to Git.
         environment = dict(GIT_ENV, XDG_CONFIG_HOME=workload_config_home())
-        excludes = workload_excludes()
-        if excludes is not None:
-            command.extend(["-c", b"core.excludesFile=" + excludes])
+        if args[0] == "ls-files":
+            key, path = b"core.excludesFile", workload_path("core.excludesFile")
+        else:
+            key, path = b"core.attributesFile", attributes_file()
+        if path is not None:
+            command.extend(["-c", key + b"=" + path])
     with subprocess.Popen(
         [*command, *args], env=environment, cwd=cwd, pass_fds=descriptors,
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -303,28 +332,14 @@ def attributes(paths, names, source=None):
             yield path, entries[i + 2:i + width:3]
 
 
-@functools.cache
-def binary_drivers():
-    # Read only the driver's boolean flag. Never invoke a command or textconv.
-    # "auto" leaves classification to the blob content.
-    raw = git("config", "--null", "--type=bool-or-str", "--get-regexp",
-              r"^diff\..*\.binary$", status=(0, 1))
-    flags = {}
-    for record in raw.split(b"\0"):
-        if record:
-            name, _, value = record.rpartition(b"\n")
-            flags[name.removeprefix(b"diff.").removesuffix(b".binary")] = value == b"true"
-    return {name for name, enabled in flags.items() if enabled}
-
-
 def binary_diff(diff):
     # Git's built-in "binary" macro expands to -diff -merge -text.
-    return diff == b"unset" or (diff not in (b"set", b"unspecified") and diff in binary_drivers())
+    return diff == b"unset" or (diff not in (b"set", b"unspecified")
+                                and checkout_flags().get(b"diff." + diff + b".binary") == b"true")
 
 
 def checkout_rules(paths, warnings):
-    default = git("config", "--get", "core.autocrlf", status=(0, 1)).strip().lower()
-    automatic = default in (b"true", b"yes", b"on", b"1", b"input")
+    automatic = checkout_flags().get(b"core.autocrlf") in (b"true", b"input")
     rules = {}
     binary = set()
     names = ("text", "eol", "crlf", "ident", "working-tree-encoding", "filter", "diff")
@@ -403,9 +418,8 @@ def worktree(head, committed, warnings):
     # Avoid git status and git add. Either can run arbitrary clean filters.
     listing = ["ls-files", "-t", "-z", "--stage", "--cached", "--others", "--exclude-standard"]
     index = git(*listing)
-    filemode = git("config", "--type=bool", "--get", "core.filemode", status=(0, 1))
-    trust_filemode = filemode.strip() != b"false"
-    symlinks = git("config", "--type=bool", "--get", "core.symlinks", status=(0, 1))
+    trust_filemode = checkout_flags().get(b"core.filemode") != b"false"
+    plain_symlinks = checkout_flags().get(b"core.symlinks") == b"false"
     plain_links = set()
     executable = set()
     gitlinks = {}
@@ -431,7 +445,7 @@ def worktree(head, committed, warnings):
                         gitlinks[path] = [mode, oid]
                 if not trust_filemode and mode == "100755" and stage in ("0", "2"):
                     executable.add(path)
-                if mode == "120000" and stage in ("0", "2") and symlinks.strip() == b"false":
+                if mode == "120000" and stage in ("0", "2") and plain_symlinks:
                     plain_links.add(path)
                 if stage != "0":
                     conflicts[path].append(metadata.decode())
@@ -1500,6 +1514,9 @@ def turn_commits(start, log, boundary, shared):
     return local - known, known | fetched | initial
 
 
+ImportedRange = collections.namedtuple("ImportedRange", "base tip")
+
+
 def incoming_prefix(topic, tip, local, verified, checkout=False):
     # A branch merged into this checkout is not necessarily external. Stop
     # before the first local commit, even if the agent already pushed it.
@@ -1517,7 +1534,19 @@ def incoming_prefix(topic, tip, local, verified, checkout=False):
     uncertain = bool(unverified - local)
     retained = unverified | (local & parents.keys())
     nested = []
-    while tip in retained:
+    while retained:
+        if tip not in retained:
+            # A local commit can be pushed before another contributor
+            # advances the same branch. Retain the local commit, then
+            # consider the verified linear range after it separately.
+            end = tip
+            while tip not in retained:
+                sources = parents.get(tip, ())
+                if len(sources) != 1:
+                    # Do not assume a retained second parent was imported.
+                    raise Unavailable
+                tip = sources[0]
+            nested.append(ImportedRange(tip, end))
         retained.remove(tip)
         sources = parents[tip]
         if len(sources) == 2:
@@ -1528,10 +1557,6 @@ def incoming_prefix(topic, tip, local, verified, checkout=False):
         elif len(sources) != 1:
             raise Unavailable
         tip = sources[0]
-    if retained:
-        # A second parent also carries unverified work. It cannot safely
-        # be treated as an upstream import.
-        raise Unavailable
     return tip if checkout or tip in parents else None, list(reversed(nested)), uncertain
 
 
@@ -1554,7 +1579,18 @@ def integration_conflicts(common, topic, full, merged, contents, deadline):
     return blocked
 
 
-def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, final, warnings, contents, deadline):
+def range_step(operation, initial, conflicts, warnings):
+    # Earlier import steps have moved the baseline up to the local work.
+    # A mismatch at the start of this range means the path also contains
+    # local edits. Do not silently attribute a subsequent rewrite upstream.
+    before = tree(operation.base, warnings)
+    after = tree(operation.tip, warnings)
+    protected = conflicts | {path for path in before.keys() | after.keys()
+                             if initial.get(path) != before.get(path)}
+    return before, after, before, after, protected
+
+
+def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, initial, final, warnings, contents, deadline):
     if not prefix and not nested:
         return
     topic = tree(topic_head, warnings)
@@ -1586,9 +1622,13 @@ def import_steps(topic_head, tip, integrated, prefix, nested, conflicts, final, 
                 translated.pop(path, None)
         yield ancestor, incoming, topic, translated, protected
 
-    for ours, theirs, result in nested:
+    for operation in nested:
         if time.monotonic() >= deadline:
             raise Unavailable
+        if isinstance(operation, ImportedRange):
+            yield range_step(operation, initial, blocked, warnings)
+            continue
+        ours, theirs, result = operation
         yield (tree(merge_base(ours, theirs), warnings), tree(theirs, warnings),
                tree(ours, warnings), tree(result, warnings), blocked)
 
@@ -1760,7 +1800,9 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
                     tree(merge_base(ours, theirs), warnings), tree(ours, warnings),
                     tree(theirs, warnings), tree(result, warnings) if result else final, contents, deadline,
                 ))
-            if operation in picks:
+            if isinstance(operation, ImportedRange):
+                steps = [range_step(operation, initial, protected, warnings)]
+            elif operation in picks:
                 patch = picks[operation]
                 old = {path: left for path, (left, _) in patch.items() if left}
                 new = {path: right for path, (_, right) in patch.items() if right}
@@ -1770,7 +1812,7 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
                 prefix, nested, unknown = incoming_prefix(topic_head, tip, local, verified)
                 unverified |= unknown
                 steps = import_steps(topic_head, tip, integrated, prefix, nested,
-                                     protected, final, warnings, contents, deadline)
+                                     protected, initial, final, warnings, contents, deadline)
             for common, incoming, topic, merged, blocked in steps:
                 uncertain, removed, remaining = apply_import(
                     initial, common, incoming, topic, merged, blocked, contents, deadline, remaining,

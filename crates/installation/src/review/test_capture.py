@@ -258,6 +258,51 @@ class Capture(unittest.TestCase):
         self.assertEqual([], binary["lines"])
         self.assertEqual("shared content", visible["lines"][0]["text"])
 
+    def check_workload_binary_attributes(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.root)
+        self.before()
+        self.write("a.txt", "hidden asset\n")
+        self.assertIn("-\t-\ta.txt", self.git("diff", "--no-ext-diff", "--no-textconv", "--numstat"))
+        active = self.after("progress")
+        self.commit("Update asset")
+        final = self.after()
+        for view in (active, self.comparison(active, "local"), final,
+                     self.comparison(final, "branch"), self.comparison(final, "commit")):
+            self.assertEqual(["a.txt"], [f["path"] for f in view["files"]])
+            self.assertTrue(view["files"][0]["binary"])
+            self.assertEqual([], view["files"][0]["lines"])
+        self.assertFalse((self.repo / "ran").exists())
+
+    def test_default_xdg_attributes_hide_binary_patches(self):
+        self.write(Path(self.env["HOME"]) / ".config/git/attributes", "*.txt binary\n")
+        self.check_workload_binary_attributes()
+
+    def test_explicit_workload_attributes_and_binary_flags_do_not_run_drivers(self):
+        del self.env["GIT_CONFIG_GLOBAL"]
+        home = Path(self.env["HOME"])
+        self.env["XDG_CONFIG_HOME"] = str(home / "custom config")
+        self.write(home / "custom config/git/config", '[diff "archive"]\n binary = false\n')
+        self.write(home / ".gitconfig", "[include]\n path = settings\n")
+        self.write(home / "settings", '[core]\n attributesFile = ~/my attributes\n'
+                   '[diff "archive"]\n binary = yes\n command = touch ran\n textconv = touch ran\n')
+        self.write(home / "my attributes", "*.txt diff=archive\n")
+        self.check_workload_binary_attributes()
+
+    def test_repository_attribute_path_and_flags_take_precedence(self):
+        home = Path(self.env["HOME"])
+        self.write(home / ".gitconfig", '[core]\n attributesFile = ~/global\n[diff "archive"]\n binary = true\n')
+        self.write(home / "global", "*.txt binary\n")
+        self.write(home / "local", "*.txt diff=archive\n*.bundle -diff\n")
+        self.git("config", "core.attributesFile", "~/local")
+        self.git("config", "diff.archive.binary", "false")
+        self.before()
+        self.write("a.txt", "visible text\n")
+        self.write("data.bundle", "hidden asset\n")
+        text, binary = self.after()["files"]
+        self.assertEqual("visible text", text["lines"][-1]["text"])
+        self.assertTrue(binary["binary"])
+        self.assertEqual([], binary["lines"])
+
     def check_removed_binary_rule(self, tree_attributes):
         self.write(".gitattributes", "*.bundle binary\n")
         self.write("data.bundle", "committed payload\n")
@@ -2100,7 +2145,7 @@ class Capture(unittest.TestCase):
         self.git("merge", "--ff-only", "v1")
         self.assert_nontracking_import()
 
-    def test_nontracking_pull_keeps_work_committed_locally_then_pushed(self):
+    def prepare_pushed_work(self):
         self.prepare_single_branch_clone()
         self.before()
         self.git("fetch", "origin", "stable")
@@ -2109,9 +2154,54 @@ class Capture(unittest.TestCase):
         self.git("-C", "../linked", "add", "local.txt")
         self.git("-C", "../linked", "commit", "-m", "Local work")
         self.git("push", "origin", "work:stable")
+
+    def test_nontracking_pull_keeps_work_committed_locally_then_pushed(self):
+        self.prepare_pushed_work()
         self.git("pull", "--ff-only", "origin", "stable")
         view = self.after()
         self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+
+    def add_external_commit_after_push(self, overlap=False):
+        self.git("-C", "../repo", "checkout", "stable")
+        self.write("../repo/later.txt", "later upstream work\n")
+        self.write("../repo/incoming.txt", "updated upstream\n")
+        if overlap:
+            self.write("../repo/local.txt", "also edited upstream\n")
+        self.git("-C", "../repo", "add", "-A")
+        self.git("-C", "../repo", "commit", "-m", "Later upstream work")
+
+    def test_pull_excludes_independent_imports_before_and_after_a_pushed_commit(self):
+        self.prepare_pushed_work()
+        self.add_external_commit_after_push()
+        self.git("pull", "--ff-only", "origin", "stable")
+        view = self.after("progress")
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
+        self.write("incoming.txt", "new local edit\n")
+        self.write("later.txt", "edit after pull\n")
+        edited = self.after()
+        self.assertEqual(["incoming.txt", "later.txt", "local.txt"], [f["path"] for f in edited["files"]])
+        self.assertEqual(["updated upstream", "later upstream work"],
+                         [f["lines"][0]["text"] for f in edited["files"][:2]])
+
+    def test_pull_keeps_overlap_after_pushed_commit_with_warning(self):
+        self.prepare_pushed_work()
+        self.add_external_commit_after_push(overlap=True)
+        self.git("pull", "--no-ff", "origin", "stable")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual("also edited upstream", view["files"][0]["lines"][0]["text"])
+        self.assertIn("Mixed", str(view["warnings"]))
+        self.assertNotIn("incomplete", str(view["warnings"]))
+
+    def test_checkout_excludes_imports_around_a_pushed_commit(self):
+        self.prepare_pushed_work()
+        self.add_external_commit_after_push()
+        self.git("fetch", "origin", "stable")
+        self.git("checkout", "--detach", "FETCH_HEAD")
+        view = self.after()
+        self.assertEqual(["local.txt"], [f["path"] for f in view["files"]])
+        self.assertEqual(["Unchanged upstream imports excluded."], view["warnings"])
 
     def test_nontracking_fetch_never_guesses_from_a_merge_of_a_raw_object_id(self):
         self.prepare_single_branch_clone()
@@ -2291,9 +2381,7 @@ class Capture(unittest.TestCase):
         self.commit("Text attributes")
         self.check_crlf_checkout()
 
-    def test_plain_file_symlink_checkout_preserves_index_mode_and_tracks_edits(self):
-        self.prepare_pull()
-        self.git("config", "core.symlinks", "false")
+    def check_plain_file_symlink_checkout(self):
         (self.repo.parent / "repo" / "link").symlink_to("a.txt")
         self.git("-C", "../repo", "add", "link")
         self.git("-C", "../repo", "commit", "-m", "New link")
@@ -2318,6 +2406,17 @@ class Capture(unittest.TestCase):
         committed = self.after()
         self.assertEqual(edited["files"], committed["files"])
         self.assertEqual([], self.comparison(committed, "local")["files"])
+
+    def test_plain_file_symlink_checkout_preserves_index_mode_and_tracks_edits(self):
+        self.prepare_pull()
+        self.git("config", "core.symlinks", "false")
+        self.check_plain_file_symlink_checkout()
+
+    def test_workload_symlink_preference_preserves_index_mode_and_tracks_edits(self):
+        del self.env["GIT_CONFIG_GLOBAL"]
+        self.write(Path(self.env["HOME"]) / ".gitconfig", "[core]\n symlinks = false\n")
+        self.prepare_pull()
+        self.check_plain_file_symlink_checkout()
 
     def test_clean_pull_and_later_edits_with_ident_and_working_tree_encoding(self):
         self.prepare_pull()
@@ -2356,6 +2455,23 @@ class Capture(unittest.TestCase):
     def test_core_autocrlf_normalizes_clean_checkout_and_edit(self):
         self.git("config", "core.autocrlf", "true")
         self.check_crlf_checkout()
+
+    def test_workload_autocrlf_normalizes_clean_clone_pull_and_edit(self):
+        del self.env["GIT_CONFIG_GLOBAL"]
+        self.write(Path(self.env["HOME"]) / ".gitconfig", "[core]\n autocrlf = true\n")
+        self.prepare_pull()
+        self.before()
+        self.git("pull", "--ff-only")
+        self.assertEqual(b"incoming\r\n", (self.repo / "upstream.txt").read_bytes())
+        self.assertEqual("", self.git("status", "--porcelain"))
+        clean = self.after("progress")
+        self.assertEqual([], clean["files"])
+        self.assertEqual([], self.comparison(clean, "local")["files"])
+        self.write("upstream.txt", b"edited\r\n")
+        edited = self.after()
+        for view in (edited, self.comparison(edited, "local")):
+            self.assertEqual(["upstream.txt"], [f["path"] for f in view["files"]])
+            self.assertEqual(["incoming", "edited"], [line["text"] for line in view["files"][0]["lines"]])
 
     def test_crlf_raw_and_auto_indexed_crlf_are_preserved(self):
         self.write("a.txt", b"a\r\nb\r\nc\r\n")
