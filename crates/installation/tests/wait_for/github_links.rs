@@ -2810,7 +2810,8 @@ async fn rejected_registrations_withdraw_disproved_heads_from_an_earlier_wait() 
                 502
             );
         } else if mode == "pending_checks" {
-            let ci = pr_checks::check("CI", "IN_PROGRESS", None, true);
+            let mut ci = pr_checks::check("CI", "IN_PROGRESS", None, true);
+            ci["checkSuite"]["commit"]["oid"] = other.clone().into();
             let mut pending = pr_checks::pr(&[ci], &["CI"]);
             pending["headRefOid"] = other.clone().into();
             pending["commits"]["nodes"][0]["commit"]["oid"] = other.clone().into();
@@ -3113,7 +3114,8 @@ async fn shared_refresh_matches_check_results_and_retracts_a_reopened_closure() 
         let f = Fixture::new().await;
         let task = f.target().await;
         let mut node = pr_checks::follow_pr();
-        let failure = pr_checks::check("CI", "COMPLETED", Some("FAILURE"), true);
+        let mut failure = pr_checks::check("CI", "COMPLETED", Some("FAILURE"), true);
+        failure["id"] = "run-ci".into();
         let pr = pr_checks::pr(&[failure], &["CI", "Unposted"]);
         node["baseRef"] = pr["baseRef"].clone();
         node["commits"] = pr["commits"].clone();
@@ -3142,6 +3144,9 @@ async fn shared_refresh_matches_check_results_and_retracts_a_reopened_closure() 
         change(&f, "alice", item(&f, "refresh")).await;
         poll_once(&f.s).await.unwrap();
         let view = list(&f.s, "alice", &format!("chatId={}", f.chat)).await;
+        if state == "OPEN" {
+            assert_eq!(view["links"][0]["checks"], "failure");
+        }
         assert_eq!(
             view["links"][0]["status"],
             node["state"].as_str().unwrap().to_lowercase()
