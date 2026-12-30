@@ -340,6 +340,7 @@ fn conversation_view_with_run(
         is_comparison: crate::delegation::comparison::is_parent(db, &chat.id)?,
         is_comparison_trial: chat.requested_by.is_some()
             && crate::delegation::comparison::trial(db, &chat.id)?,
+        comparison_task_id: None,
 
         scheduled_times: followups::times(db, &chat.id)?,
         followups: None,
@@ -635,6 +636,11 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
         result["pendingQuestions"] = 0.into();
         result["pendingSideQuestions"] = 0.into();
         return Ok(result);
+    }
+    if result["isComparisonTrial"] == true
+        && let Some(message) = crate::delegation::comparison::initial_message(db, id)?
+    {
+        result["comparisonTaskId"] = message.into();
     }
     let followups = followups::list(db, id)?;
     if !followups.is_empty() {

@@ -3111,6 +3111,7 @@ function key(event: KeyboardEvent) {
                 <QueueStrip
                   :read-only="readOnly"
                   :pending="pending"
+                  :comparison-task-id="detail?.comparisonTaskId"
                   :models="codexModels"
                   :paused="!!detail?.paused"
                   :working="active"

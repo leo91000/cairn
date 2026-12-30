@@ -268,7 +268,11 @@ test('reduced motion shows and hides every moment at once', async ({ page }) => 
 test.describe('Model comparison', () => {
   const comparisonUrl = useViteFixture('model-comparison.html', 'apps/web/public')
 
-  async function simulate(page: Page) {
+  async function simulate(page: Page, queuedTrial?: {
+    chatId: string
+    taskId: string
+    messages: { id: string, text: string }[]
+  }) {
     const revision = 'ab47c07d894e0c3f56a83a4cb6a0197e41c34acd'
     const nextRevision = '3c1a6c85bea6127f5d9c9ae40cef014bf6554c9f'
     const task = 'Keep search filters when returning to the list.'
@@ -345,6 +349,7 @@ test.describe('Model comparison', () => {
         return route.fulfill({ json: { connected: path.includes('/codex/'), checkedAt: Date.now(), models } })
       if (path.endsWith('/stream')) {
         const id = path.split('/').at(-2)!
+        const queue = queuedTrial?.chatId === id ? queuedTrial : undefined
         const chat = {
           id,
           title: id === 'parent' ? 'Search filters' : 'Quick coder',
@@ -352,7 +357,16 @@ test.describe('Model comparison', () => {
           projectId: 'project',
           isComparison: id === 'parent',
           isComparisonTrial: results.candidates.some(candidate => candidate.chatId === id) && results.selectedId !== id,
-          messages: [],
+          comparisonTaskId: queue?.taskId,
+          paused: !!queue,
+          messages: queue?.messages.map(message => ({
+            ...message,
+            chatId: id,
+            status: 'queued',
+            mode: 'queue',
+            model: id,
+            attachments: [],
+          })) ?? [],
           questions: [],
           sideQuestions: [],
           lifecycle: 'active',
@@ -607,6 +621,35 @@ test.describe('Model comparison', () => {
     await page.goBack()
     await expect(view).toContainText('Chosen')
     await expect(view.getByRole('button', { name: 'Continue with A' })).toHaveCount(0)
+  })
+
+  test('a trial keeps the queued comparison task fixed and lets people edit follow-ups', async ({ page }) => {
+    await simulate(page, {
+      chatId: 'deep',
+      taskId: 'initial',
+      messages: [
+        { id: 'initial', text: 'Compare the search filters.' },
+        { id: 'followup', text: 'Check the mobile view.' },
+      ],
+    })
+    await page.goto(`${comparisonUrl()}#/chats/deep`)
+    const sheet = page.getByRole('dialog', { name: 'Queued message' })
+    const edit = sheet.getByRole('button', { name: 'Edit', exact: true })
+    await page.getByRole('button', { name: '+ 1 other message', exact: true }).click()
+    await page.getByRole('button', { name: 'Queued message options: Compare the search filters.' }).click()
+    await expect(sheet).toBeVisible()
+    await expect(edit).toHaveCount(0)
+    await expect(sheet.getByRole('button', { name: 'Remove from queue' })).toBeEnabled()
+    await page.keyboard.press('Escape')
+
+    await page.getByRole('button', { name: 'Queued message options: Check the mobile view.' }).click()
+    await edit.click()
+    const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+    await expect(composer).toHaveValue('Check the mobile view.')
+    await composer.fill('Check mobile and desktop.')
+    const saved = page.waitForRequest('**/api/chats/deep/messages/followup')
+    await page.getByRole('button', { name: 'Save', exact: true }).click()
+    expect((await saved).postDataJSON()).toMatchObject({ text: 'Check mobile and desktop.' })
   })
 
   test('only the chosen candidate can schedule messages or start a goal', async ({ page }) => {

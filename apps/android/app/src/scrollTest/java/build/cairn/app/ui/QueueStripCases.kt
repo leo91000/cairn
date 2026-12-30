@@ -59,6 +59,49 @@ abstract class QueueStripCases {
 
     @Test fun steeringAQueuedFalsePositiveRequiresFreshConsentEvenAfterCancel() = queueJourney(true)
 
+    @Test
+    fun onlyTheGeneratedComparisonTaskIsProtectedFromEditingAndSteering() {
+        val task = messages.first()
+        val followup = messages[1]
+        var removed: String? = null
+        var edited: String? = null
+
+        compose.setContent {
+            CairnTheme {
+                Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
+                    QueueStrip(
+                        pending = listOf(task, followup),
+                        privateQuestions = emptySet(),
+                        comparisonTaskId = task.id,
+                        expanded = true,
+                        toggle = {},
+                        busy = false,
+                        canSteer = true,
+                        paused = false,
+                        edit = { edited = it.id },
+                        steer = { fail() },
+                        remove = { removed = it.id },
+                        togglePause = {},
+                        attachments = {},
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithText("Maintenant").assertDoesNotExist()
+        compose.onNodeWithText(task.text).performClick()
+        compose.onNodeWithTag("queued-message-sheet").assertExists()
+        compose.onNodeWithText("Modifier").assertDoesNotExist()
+        compose.onNodeWithText("Envoyer maintenant").assertDoesNotExist()
+        compose.onNodeWithText("Retirer de la file").performClick()
+        compose.runOnIdle { assertEquals(task.id, removed) }
+
+        compose.onNodeWithText(followup.text).performClick()
+        compose.onNodeWithText("Envoyer maintenant").assertIsEnabled()
+        compose.onNodeWithText("Modifier").performClick()
+        compose.runOnIdle { assertEquals(followup.id, edited) }
+    }
+
     private fun queueJourney(review: Boolean) {
         val synthetic = "ghp_0123456789abcdefghij"
         val queued =

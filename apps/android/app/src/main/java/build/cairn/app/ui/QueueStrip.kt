@@ -36,6 +36,7 @@ import build.cairn.app.data.speedNote
 internal fun QueueStrip(
     pending: List<ChatMessage>,
     privateQuestions: Set<String>,
+    comparisonTaskId: String?,
     expanded: Boolean,
     toggle: () -> Unit,
     busy: Boolean,
@@ -52,11 +53,16 @@ internal fun QueueStrip(
     attachments: @Composable (List<ChatAttachment>) -> Unit,
 ) {
     var selected by rememberSaveable { mutableStateOf<String?>(null) }
-    fun steerable(message: ChatMessage) =
+    // Sending a queued message immediately also edits it, by changing its delivery mode.
+    fun editable(message: ChatMessage) =
         !readOnly &&
-            canSteer &&
             message.status == "queued" &&
             message.questionId == null &&
+            message.id != comparisonTaskId
+
+    fun steerable(message: ChatMessage) =
+        canSteer &&
+            editable(message) &&
             message.mode != "steer" &&
             // A plan request waits for its own turn: it cannot restrict a turn already running.
             message.plan != true
@@ -180,10 +186,7 @@ internal fun QueueStrip(
                 busy = busy,
                 paused = paused,
                 steer = if (steerable(message)) ({ steer(message) }) else null,
-                edit =
-                    if (!readOnly && message.status == "queued" && message.questionId == null)
-                        ({ edit(message) })
-                    else null,
+                edit = if (editable(message)) ({ edit(message) }) else null,
                 remove = if (message.status == "queued") ({ remove(message) }) else null,
                 togglePause = togglePause.takeUnless { readOnly && paused },
                 attachments = attachments,

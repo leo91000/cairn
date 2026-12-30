@@ -255,6 +255,9 @@ async fn partial_preparation_failure_retries_one_child_stop_fences_the_tree() {
         })
         .await
         .unwrap();
+    let held = f.s.chat_detail(&a).await.unwrap();
+    assert!(held["comparisonTaskId"].is_string());
+    assert_eq!(held["comparisonTaskId"], held["messages"][0]["id"]);
     let partial = read(&f.s, parent).await;
     assert_eq!(partial["candidates"][0]["state"], "failed");
     assert_eq!(partial["candidates"][0]["canRetry"], true);
@@ -739,6 +742,16 @@ async fn both_mcp_chat_views_reflect_trial_eligibility_after_selection() {
                 };
                 assert_eq!(item["isComparisonTrial"], expected);
                 assert_eq!(detail["chat"]["isComparisonTrial"], expected);
+                let task = &detail["chat"]["comparisonTaskId"];
+                if chosen && child == &first {
+                    assert!(task.is_null());
+                } else {
+                    assert!(task.is_string());
+                    assert_eq!(
+                        task,
+                        &f.s.chat_detail(child).await.unwrap()["messages"][0]["id"]
+                    );
+                }
             }
         }
     }
@@ -1088,6 +1101,9 @@ async fn withdrawing_a_failed_trial_prevents_replaying_the_frozen_prompt() {
     .await
     .unwrap_err();
     assert_eq!(error.status, 409);
+    let after = f.s.chat_detail(&a).await.unwrap();
+    assert!(after["comparisonTaskId"].is_null());
+    assert_eq!(after["isComparisonTrial"], true);
     let next = id();
     f.s.chat_send(&a, json!({ "id": next, "text": "Replacement" }))
         .await

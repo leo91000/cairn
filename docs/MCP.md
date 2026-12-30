@@ -311,7 +311,10 @@ and quota can change after the preview.
    Schedule follow-ups or start an automatic goal only after choosing the
    conversation. The optional chat flag `isComparisonTrial` is true while
    these actions are unavailable. Selection clears the flag on the chosen
-   child and future replies address the user directly.
+   child and future replies address the user directly. In `get_chat`,
+   `comparisonTaskId` identifies the generated message while it belongs
+   to a trial. You may withdraw it while queued. Only subsequent queued
+   messages can be edited.
    Normal environment expiration rules apply.
 
 The relay and MCP execute deadlines still apply. When Git preparation

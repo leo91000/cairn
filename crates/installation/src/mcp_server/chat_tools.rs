@@ -43,6 +43,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "pendingQuestions",
         "isComparison",
         "isComparisonTrial",
+        "comparisonTaskId",
         "requestedBy",
         "requester",
         "contextUsage",

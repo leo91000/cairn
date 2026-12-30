@@ -24,6 +24,8 @@ authorized users can stop one or both tasks, retry an eligible candidate or
 choose a solution and continue in that conversation. Both clients allow ordinary
 messages in trials, hide scheduling and explain why `/goal` is unavailable.
 Choosing a solution restores scheduling and goals in that conversation only.
+While the generated task is queued, users can remove it but cannot edit it or
+send it into a running turn. Ordinary follow-ups keep their usual queue actions.
 
 Android keeps unconfirmed request IDs across process restarts until confirmation
 or local logout. Re-entering the same task and settings at the same revision

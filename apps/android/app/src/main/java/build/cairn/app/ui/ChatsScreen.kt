@@ -2457,6 +2457,7 @@ internal fun ChatPage(
                                             .filter { q -> q.fields.any { it.secret } }
                                             .map { it.id }
                                             .toSet(),
+                                        chat?.comparisonTaskId,
                                         queueExpanded,
                                         { queueExpanded = !queueExpanded },
                                         busy = state.busy,

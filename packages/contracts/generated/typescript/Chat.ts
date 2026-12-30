@@ -31,6 +31,10 @@ export interface Chat {
    */
   isComparisonTrial?: boolean
   /**
+   * Detail only. The generated trial message may be withdrawn but cannot be edited.
+   */
+  comparisonTaskId?: string
+  /**
    * Confirmed send times for the calendar. Message bodies are detail-only.
    */
   scheduledTimes?: number[]
