@@ -119,6 +119,12 @@ data class Workspace(
     fun modelCatalog(provider: String): ModelCatalog =
         modelCatalogs[provider] ?: ModelCatalog(connected = true)
 
+    /** Cached ACP rows identify accounts that the owner may have disconnected or revoked. */
+    internal fun cachedModelCatalog(provider: String): ModelCatalog {
+        val catalog = modelCatalog(provider)
+        return if (provider == ACP) catalog.copy(models = emptyList()) else catalog
+    }
+
     val isOwner: Boolean
         get() = installation?.role == InstallationRole.Owner
 
@@ -1402,12 +1408,12 @@ internal constructor(
                     try {
                         target
                             .listModels(ListModelsInput(provider = agent.provider))
-                            .withCachedInventory(state.value.modelCatalog(agent.provider))
+                            .withCachedInventory(state.value.cachedModelCatalog(agent.provider))
                     } catch (e: Exception) {
                         if (e is CancellationException || (e is ApiException && e.status == 401))
                             throw e
                         state.value
-                            .modelCatalog(agent.provider)
+                            .cachedModelCatalog(agent.provider)
                             .copy(
                                 stale = true,
                                 error = "Catalogue temporairement indisponible.",
@@ -1495,7 +1501,7 @@ internal constructor(
             // A request started before sign-out or a server change must not restore old data.
             if (connection !== target || !state.value.session.authenticated) return null
             if (availabilityOnly) return fresh
-            val catalog = fresh.withCachedInventory(state.value.modelCatalog(provider))
+            val catalog = fresh.withCachedInventory(state.value.cachedModelCatalog(provider))
             mutable.update { it.copy(modelCatalogs = it.modelCatalogs + (provider to catalog)) }
             // The picker can display cached rows. Search needs to know which rows
             // the installation actually returned, including partial inventories.
@@ -1509,7 +1515,7 @@ internal constructor(
             }
             if (availabilityOnly) return null
             mutable.update {
-                val cached = it.modelCatalog(provider)
+                val cached = it.cachedModelCatalog(provider)
                 val unavailable =
                     cached.copy(
                         stale = true,

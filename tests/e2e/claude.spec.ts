@@ -1298,7 +1298,11 @@ test('installation Plan opt-in controls the composer live and preserves an expli
   const enable = page.getByRole('switch', { name: 'Offer Plan in the composer' })
   await expect(enable).not.toBeChecked()
   await enable.click()
+  // The checkbox changes before the manager commits the setting. Wait for
+  // the save to finish before leaving the installation page.
+  await expect(enable).toBeEnabled()
   await expect(enable).toBeChecked()
+  await expect.poll(async () => (await workspace.api('/api/settings/chat-plan')).enabled).toBe(true)
   await page.goto(workspacePath('/chats'))
   const toggle = page.getByTestId('plan-toggle')
   await expect(toggle).toBeVisible()

@@ -122,7 +122,7 @@ pub struct ChatMessage {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
-    #[schemars(pattern("^(|codex|claude|opencode|antigravity)$"))]
+    #[schemars(pattern("^(|codex|claude|opencode|antigravity|acp)$"))]
     #[ts(type = r#""" | import('../../accounts').Provider"#)]
     pub provider: String,
     #[serde(default)]
@@ -345,7 +345,7 @@ pub struct ContextUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CodingAgentSwitch {
-    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity|acp)$"))]
     pub provider: AgentProvider,
     pub error: Option<String>,
     /// Set when Cairn moves the turn to its agent's fallback, instead of a person.
@@ -370,7 +370,7 @@ wire_enum! {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatFallback {
-    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity|acp)$"))]
     pub provider: AgentProvider,
     pub model: String,
     pub reasoning: String,
@@ -521,7 +521,7 @@ pub struct Chat {
     #[ts(optional = nullable)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     pub provider: Option<AgentProvider>,
     #[serde(default)]
@@ -546,7 +546,7 @@ pub struct Chat {
     #[ts(optional = nullable)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     pub account_required: Option<AgentProvider>,
     #[serde(default)]
@@ -725,7 +725,7 @@ pub struct ChatMessageInput {
     #[schemars(with = "String", pattern("^(queue|steer)$"))]
     pub mode: MessageMode,
     #[serde(default)]
-    #[schemars(pattern("^(|codex|claude|opencode|antigravity)$"))]
+    #[schemars(pattern("^(|codex|claude|opencode|antigravity|acp)$"))]
     pub provider: String,
     #[serde(default)]
     #[schemars(
@@ -793,7 +793,7 @@ impl ChatMessageInput {
         }
         if !matches!(
             self.provider.as_str(),
-            "" | "codex" | "claude" | "opencode" | "antigravity"
+            "" | "codex" | "claude" | "opencode" | "antigravity" | "acp"
         ) {
             return Err("Invalid coding agent.".into());
         }
@@ -910,7 +910,7 @@ pub struct EditChatMessage {
     #[schemars(with = "String", pattern("^(queue|steer)$"))]
     pub mode: MessageMode,
     #[serde(default)]
-    #[schemars(pattern("^(|codex|claude|opencode|antigravity)$"))]
+    #[schemars(pattern("^(|codex|claude|opencode|antigravity|acp)$"))]
     pub provider: String,
     #[serde(default)]
     #[schemars(
@@ -1129,7 +1129,7 @@ pub struct CompactionReply {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct CodingAgentChoice {
-    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity|acp)$"))]
     pub provider: AgentProvider,
     pub label: String,
 }
@@ -1142,7 +1142,7 @@ pub struct CodingAgentOptions {
     #[serde(default)]
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     pub provider: Option<AgentProvider>,
     #[serde(default)]
@@ -1160,7 +1160,7 @@ pub struct SwitchChatCodingAgentInput {
     pub request_id: String,
     #[schemars(length(min = 1, max = 200))]
     pub turn_id: String,
-    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity)$"))]
+    #[schemars(with = "String", pattern("^(codex|claude|opencode|antigravity|acp)$"))]
     pub provider: AgentProvider,
 }
 

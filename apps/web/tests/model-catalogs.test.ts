@@ -33,6 +33,24 @@ beforeEach(async () => {
 afterEach(() => vi.unstubAllGlobals())
 
 describe('coding-agent model catalogs', () => {
+  it('keeps named ACP instances in memory and withdraws stale model choices', async () => {
+    const { modelCatalogs } = await import('../src/models')
+    const { catalog, load } = modelCatalogs.acp
+    const models = [{ model: 'private-id/alpha', displayName: 'Private · Alpha' }]
+    request.mockResolvedValueOnce({ connected: true, models, stale: false })
+    await load()
+    expect(catalog.models).toEqual(models)
+    expect(localStorage.getItem('fixture-installation:cairn-models:acp')).toBeNull()
+    request.mockResolvedValueOnce({ connected: true, models: [], stale: true })
+    await load()
+    expect(catalog.models).toEqual([])
+    request.mockResolvedValueOnce({ connected: true, models, stale: false })
+    await load()
+    request.mockRejectedValueOnce(new Error('Unavailable'))
+    await load()
+    expect(catalog.models).toEqual([])
+  })
+
   it('reports a missing availability route as a failed check', async () => {
     const { modelCatalogs } = await import('../src/models')
     const models = modelCatalogs.opencode

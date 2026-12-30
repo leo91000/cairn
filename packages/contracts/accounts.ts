@@ -62,6 +62,15 @@ export const providers: Record<Provider, {
     // Cairn's hook allows only reading tools during a plan turn, without a shell.
     planTurns: true,
   },
+  acp: {
+    label: 'ACP',
+    vendor: 'Agent Client Protocol',
+    subscription: 'Catalog instance · API key',
+    connection: 'apiKey',
+    requiresModel: true,
+    ordered: false,
+    planTurns: false,
+  },
 }
 
 /** Remaining percentage under which a window is running low. */

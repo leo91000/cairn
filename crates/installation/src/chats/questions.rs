@@ -351,10 +351,16 @@ pub(crate) fn answer(
     // The answer to a plan turn's question is a plan request: it joins a running plan
     // turn, and otherwise waits for its own rather than joining a turn that can write.
     let plan = db.plan_question(chat_id, &question.id)?;
-    let joins_plan = db
-        .run(chat_id)?
-        .is_some_and(|run| super::planning(&run) && super::run_is_active(&run));
-    let mode = if plan && !joins_plan {
+    let run = db.run(chat_id)?;
+    let joins_plan = run
+        .as_ref()
+        .is_some_and(|run| super::planning(run) && super::run_is_active(run));
+    // ACP accepts questionnaire answers on the next turn, even when the
+    // question was asked before the provider reported a blocked outcome.
+    let queue_only = run
+        .as_ref()
+        .is_some_and(|run| run["snapshot"]["agent"]["provider"] == "acp");
+    let mode = if queue_only || (plan && !joins_plan) {
         "queue"
     } else {
         "steer"

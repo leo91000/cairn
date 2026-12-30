@@ -9,7 +9,9 @@ import { api, state } from './api'
 
 // The last catalog is kept locally so pickers can label saved models without
 // fetching on every page load; opening a picker refreshes it.
-function stored(key: string): { models: ModelCatalog['models'], connected?: boolean } {
+function stored(key: string | null): { models: ModelCatalog['models'], connected?: boolean } {
+  if (!key)
+    return { models: [] }
   try {
     const value = JSON.parse(localStorage.getItem(key) || 'null')
     if (Array.isArray(value?.models) && typeof value.connected === 'boolean')
@@ -20,7 +22,9 @@ function stored(key: string): { models: ModelCatalog['models'], connected?: bool
   return { models: [] }
 }
 
-function store(key: string, catalog: ReturnType<typeof stored>) {
+function store(key: string | null, catalog: ReturnType<typeof stored>) {
+  if (!key)
+    return
   try {
     localStorage.setItem(key, JSON.stringify({ models: catalog.models, connected: catalog.connected }))
   }
@@ -29,7 +33,8 @@ function store(key: string, catalog: ReturnType<typeof stored>) {
 
 function createCatalog(provider: Provider, installationId: string) {
   const scope = installationId ? `${installationId}:` : ''
-  const key = `${scope}cairn-models:${provider}`
+  // ACP model labels include account names and IDs. Keep this inventory in memory only.
+  const key = provider === 'acp' ? null : `${scope}cairn-models:${provider}`
   const saved = stored(key)
   const catalog = reactive({
     models: saved.models,
@@ -92,7 +97,8 @@ function createCatalog(provider: Provider, installationId: string) {
         if (requestRevision !== revision)
           return
         // A stale, empty inventory can still confirm the account pool.
-        const models = value.connected === true && value.stale && !value.models.length ? catalog.models : value.models
+        const keepPrevious = provider !== 'acp' && value.connected === true && value.stale && !value.models.length
+        const models = keepPrevious ? catalog.models : value.models
         applyConnection(value.connected, connectionRequest)
         // One account can be stale while another still returns usable rows.
         catalog.inventoryReceived = value.models.length > 0
@@ -107,6 +113,8 @@ function createCatalog(provider: Provider, installationId: string) {
         if (requestRevision === revision) {
           catalog.error = error.message
           catalog.stale = true
+          if (provider === 'acp')
+            catalog.models = []
         }
       })
       .finally(() => {

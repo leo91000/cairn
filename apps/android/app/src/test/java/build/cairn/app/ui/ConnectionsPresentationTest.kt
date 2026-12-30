@@ -27,6 +27,15 @@ class ConnectionsPresentationTest {
         )
 
     @Test
+    fun acpRemovalWarnsThatPinnedConversationsCannotResumeAndOffersPausing() {
+        val warning = accountRemovalMessage(account("work", ACP))
+        assertTrue(warning.contains("ne pourront plus reprendre"))
+        assertTrue(warning.contains("Utiliser pour les nouvelles exécutions"))
+        assertTrue("autres comptes" !in warning)
+        assertTrue(accountRemovalMessage(account("work", "opencode")).contains("autres comptes"))
+    }
+
+    @Test
     fun `only coding agents in use wait for an account, once each`() {
         val paused = account("paused", "codex", status = "paused", enabled = false)
         val expired = account("expired", "claude", state = "error", status = "reconnect")

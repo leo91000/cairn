@@ -875,6 +875,13 @@ impl RunCheckpoint {
         let manual_resume =
             message.is_some_and(|message| self.manual_antigravity_resume_pending(message));
         if manual_resume && !has_saved_session {
+            if plan["provider"] == "acp" {
+                return Err(crate::error::Error::coded(
+                    409,
+                    "acp_session_unconfirmed",
+                    "The saved ACP session is unavailable. Send a new message to continue.",
+                ));
+            }
             return Err(crate::error::Error::coded(
                 409,
                 crate::antigravity::SESSION_UNAVAILABLE_CODE,
@@ -3554,6 +3561,14 @@ mod tests {
             error.code.as_deref(),
             Some(crate::antigravity::SESSION_UNAVAILABLE_CODE)
         );
+
+        let mut acp = plan("message");
+        acp["provider"] = "acp".into();
+        let error = saved
+            .authorize_antigravity_input(&mut acp, false)
+            .unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("acp_session_unconfirmed"));
+        assert!(!error.message.contains("Antigravity"));
 
         let mut other = plan("other");
         saved.authorize_antigravity_input(&mut other, true).unwrap();

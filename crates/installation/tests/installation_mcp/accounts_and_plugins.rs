@@ -429,7 +429,7 @@ async fn model_catalogs_and_unsupported_account_capabilities_share_all_three_tra
     let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
     let member =
         common::RelayContext::new(&common::relay_fixture::member_context(&s, "member").await);
-    for provider in ["codex", "claude", "opencode"] {
+    for provider in ["codex", "claude", "opencode", "acp"] {
         for (tool, path) in [
             ("list_models", format!("/api/{provider}/models")),
             (
@@ -450,6 +450,30 @@ async fn model_catalogs_and_unsupported_account_capabilities_share_all_three_tra
                 if provider == "codex" {
                     assert_eq!(expected["connected"], false, "{expected}");
                 }
+            } else if provider == "acp" {
+                assert_eq!(expected["providers"].as_array().unwrap().len(), 3);
+                assert!(
+                    expected["providers"][0]["name"]
+                        .as_str()
+                        .unwrap()
+                        .contains("SHA-256")
+                );
+                for rpc in McpEndpoint::both(&app, &public, agent_token) {
+                    let (_, response) = rpc
+                        .call(
+                            "connect_coding_agent_account",
+                            json!({
+                                "provider":"acp",
+                                "name":"Refused",
+                                "modelProvider":expected["providers"][0]["id"],
+                                "apiKey":"private-synthetic-acp",
+                            }),
+                        )
+                        .await;
+                    assert_eq!(result(&response)["kind"], "humanRequired");
+                    assert!(!response.to_string().contains("private-synthetic-acp"));
+                }
+                assert!(!s.config.data_dir.join("acp-archives").exists());
             } else if provider != "opencode" {
                 assert_eq!(expected["kind"], "unsupported");
                 assert_eq!(expected["capability"], "apiKey");
@@ -1927,5 +1951,136 @@ async fn claude_aliases_use_the_new_models_efforts_across_all_transports() {
             .call("list_models", json!({ "provider": "claude" }))
             .await;
         assert_eq!(result(&response), &http);
+    }
+}
+
+#[tokio::test]
+async fn acp_owner_approval_and_instance_selection_across_transports() {
+    use sha2::{Digest, Sha256};
+
+    let root = TempDir::new().unwrap();
+    let (s, client) = main_client(&root).await;
+    let public = common::relay_fixture::grant(&s, &["read", "manage"]).await;
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let member =
+        common::RelayContext::new(&common::relay_fixture::member_context(&s, "member").await);
+    let program = root.path().join("owner-program");
+    let bytes = b"#!/bin/false\n";
+    std::fs::write(&program, bytes).unwrap();
+    let policy = json!({
+        "allow": [],
+        "local": [{
+            "name": "internal",
+            "version": "1",
+            "license": "MIT",
+            "program": program,
+            "sha256": format!("{:x}", Sha256::digest(bytes)),
+            "args": ["--literal"],
+            "env": {},
+            "keyEnv": "ACP_KEY",
+            "models": ["approved"],
+        }],
+    });
+    std::fs::write(
+        s.config.data_dir.join("acp-policy.json"),
+        policy.to_string(),
+    )
+    .unwrap();
+    let (_, profiles) = account_http(
+        &app,
+        &owner,
+        "GET",
+        "/api/accounts/providers/acp",
+        Value::Null,
+    )
+    .await;
+    assert!(!profiles.to_string().contains("--literal"));
+    let connection = json!({
+        "provider": "acp",
+        "name": "Internal",
+        "modelProvider": profiles["providers"][0]["id"],
+        "apiKey": "synthetic-approval-key",
+    });
+    let (status, _) =
+        account_http(&app, &member, "POST", "/api/accounts", connection.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, saved) = account_http(&app, &owner, "POST", "/api/accounts", connection).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let instance = saved["account"]["id"].as_str().unwrap();
+    let (_, models) = account_http(&app, &owner, "GET", "/api/acp/models", Value::Null).await;
+    assert_eq!(models["models"][0]["model"], format!("{instance}/approved"));
+    for status in ["running", "succeeded"] {
+        let chat = cairn_installation::config::id();
+        let mut run = json!({
+            "chatId": chat,
+            "status": status,
+            "snapshot": {"agent": {
+                "id": MAIN_AGENT_ID,
+                "provider": "acp",
+                "model": models["models"][0]["model"],
+                "access": {"backend": "firecracker", "sandbox": "yolo"},
+            }},
+        });
+        add_conversation_run_fixture(&s.store, &mut run).await;
+        let question = hex_digest(&chat);
+        s.question_receive(
+            &chat,
+            json!({
+                "id": question,
+                "blocking": status == "succeeded",
+                "fields": [{"id": "scope", "title": "Which scope?"}],
+            }),
+        )
+        .await
+        .unwrap();
+        let answer = cairn_installation::config::id();
+        s.question_answer(
+            &chat,
+            &question,
+            json!({
+                "id": answer,
+                "answers": {"scope": {"comment": "Continue"}},
+            }),
+        )
+        .await
+        .unwrap();
+        let message = s
+            .store
+            .read(move |db| db.conversation_message(&chat, &answer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(message.mode, cairn_contracts::MessageMode::Queue);
+        assert_eq!(message.question_id.as_deref(), Some(question.as_str()));
+    }
+
+    for rpc in McpEndpoint::both(&app, &public, client.token()) {
+        let (_, catalog) = rpc.call("list_models", json!({"provider":"acp"})).await;
+        assert_eq!(result(&catalog), &models);
+        assert!(!catalog.to_string().contains("synthetic-approval-key"));
+        let mut agent = json!({
+            "name": "ACP reviewer",
+            "provider": "acp",
+            "model": format!("{instance}/unknown"),
+            "reasoning": "",
+            "access": { "backend": "firecracker", "sandbox": "yolo" },
+        });
+        let (_, refused) = rpc.call("save_agent", create_profile(agent.clone())).await;
+        assert_eq!(refused["result"]["isError"], true, "{refused}");
+        assert!(
+            refused.to_string().contains("ACP instance and model"),
+            "{refused}"
+        );
+        agent["model"] = models["models"][0]["model"].clone();
+        let (_, response) = rpc.call("save_agent", create_profile(agent.clone())).await;
+        assert_eq!(result(&response)["model"], agent["model"]);
+
+        let path = s.config.data_dir.join("acp-policy.json");
+        std::fs::write(&path, br#"{"allow":[]}"#).unwrap();
+        let (_, blocked) = rpc.call("save_agent", create_profile(agent)).await;
+        assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+        assert!(blocked.to_string().contains("ACP policy"), "{blocked}");
+        std::fs::write(path, policy.to_string()).unwrap();
     }
 }

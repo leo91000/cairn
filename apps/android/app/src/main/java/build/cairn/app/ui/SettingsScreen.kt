@@ -283,15 +283,17 @@ internal fun CodingAgentSettingsScreen(
             HelpTip("Agents de code", "Valeurs de départ. Chaque agent peut avoir les siennes.")
         },
     ) {
-        codingAgents.forEachIndexed { index, agent ->
-            if (index > 0) RowDivider()
-            SignalRow(
-                providerLabel(agent.provider),
-                leading = { ProviderBrand(agent.provider, 40.dp) },
-            ) {
-                navigate("coding-agent-configuration/${agent.provider}")
+        codingAgents
+            .filterNot { it.provider == ACP }
+            .forEachIndexed { index, agent ->
+                if (index > 0) RowDivider()
+                SignalRow(
+                    providerLabel(agent.provider),
+                    leading = { ProviderBrand(agent.provider, 40.dp) },
+                ) {
+                    navigate("coding-agent-configuration/${agent.provider}")
+                }
             }
-        }
         SignalSection("Nouvelle conversation")
         ChatPlanSettings(vm)
     }

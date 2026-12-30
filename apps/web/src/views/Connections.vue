@@ -368,6 +368,9 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
               :text="`${providers[group.provider].label} models offered by several connections run on the first available one, top to bottom.`"
             />
           </div>
+          <p v-else-if="group.provider === 'acp'" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
+            Each ACP instance has its own key and models. Runs stay on the selected instance.
+          </p>
           <p v-else-if="group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
             New {{ providers[group.provider].label }} runs prefer the available account with the most capacity left.
           </p>
@@ -407,7 +410,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
         </section>
       </div>
       <p v-else-if="!missing.length && !accounts.readError.value" class="rounded-[20px] border border-dashed border-control px-5 py-6 text-[13.5px] text-muted">
-        No account yet. Your agents work with your own Claude, Codex, OpenCode or Antigravity accounts.
+        No account yet. Connect Claude, Codex, OpenCode, Antigravity or an ACP instance.
       </p>
     </div>
   </section>

@@ -129,6 +129,8 @@ class AccountsJourneyTest {
         }
     }
 
+    @Test fun acpRequiresAnExplicitProfileAndClearsKeysBetweenProfiles() = compose.connectAcp()
+
     @Test
     fun `Claude signs in with the shared sheet, sending only its one-time code`() {
         val server = Accounts().apply { accounts += work }

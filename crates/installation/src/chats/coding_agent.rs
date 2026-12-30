@@ -128,10 +128,14 @@ fn selection(agent: &Value, provider: Provider, model: &str) -> Value {
 }
 
 async fn choices(s: &Service, agent: &Value) -> Result<Vec<Choice>> {
+    if Provider::of_agent(agent)? == Provider::Acp {
+        return Ok(Vec::new());
+    }
     let accounts = s.accounts.list(s).await?;
     let mut choices = Vec::new();
     for provider in Provider::ALL {
-        if provider.as_str() == text(agent, "provider")
+        if provider == Provider::Acp
+            || provider.as_str() == text(agent, "provider")
             || !accounts
                 .iter()
                 .any(|account| account.provider == provider.into() && available(account))

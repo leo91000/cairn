@@ -123,7 +123,7 @@ data class Chat(
 ) {
     init {
         accountRequired?.let {
-            require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
+            require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(it))
         }
         require(createdAt in 0L..9007199254740991L)
         environmentExpirationCause?.let {
@@ -136,7 +136,7 @@ data class Chat(
         require(pendingQuestions >= 0L)
         require(pendingSideQuestions >= 0L)
         provider?.let {
-            require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(it))
+            require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(it))
         }
         readAt?.let { require(it in 0L..9007199254740991L) }
         snoozedUntil?.let { require(it in 1L..9007199254740991L) }

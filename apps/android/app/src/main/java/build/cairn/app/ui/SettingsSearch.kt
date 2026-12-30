@@ -61,11 +61,12 @@ private val AllSettingsSearchEntries =
         ),
         SettingsSearchEntry(
             title = "Comptes IA",
-            detail = "Espace › Connexions · Codex, Claude Code, OpenCode, Antigravity",
+            detail = "Espace › Connexions · Codex, Claude Code, OpenCode, Antigravity, ACP",
             route = connectionsRoute(ConnectionKind.Accounts),
             icon = CairnIcons.Bolt,
             ownerOnly = true,
-            keywords = "connexions quota comptes fournisseurs claude codex opencode antigravity",
+            keywords =
+                "connexions quota comptes fournisseurs claude codex opencode antigravity acp gemini vibe kiro",
         ),
         SettingsSearchEntry(
             title = "Plugins",

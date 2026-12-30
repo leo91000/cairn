@@ -8,6 +8,6 @@ import kotlinx.serialization.Serializable
 data class AccountProviderInput(val provider: String) {
 
     init {
-        require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(provider))
+        require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(provider))
     }
 }

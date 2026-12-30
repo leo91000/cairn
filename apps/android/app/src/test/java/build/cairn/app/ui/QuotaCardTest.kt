@@ -57,7 +57,7 @@ class QuotaCardTest {
             width = w
             scale = s
             compose.waitForIdle()
-            for (name in listOf("Codex", "Claude", "OpenCode", "Antigravity")) {
+            for (name in listOf("Codex", "Claude", "OpenCode", "Antigravity", "ACP")) {
                 val layouts = mutableListOf<TextLayoutResult>()
                 compose.onNodeWithText(name, useUnmergedTree = true).performSemanticsAction(
                     SemanticsActions.GetTextLayoutResult

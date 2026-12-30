@@ -53,7 +53,7 @@ pub(super) struct TurnStop {
 
 fn unstarted_turn_output(plan: &Value) -> Option<String> {
     let chat = &plan["chat"];
-    if chat["provider"] != "antigravity" {
+    if !matches!(chat["provider"].as_str(), Some("antigravity" | "acp")) {
         return None;
     }
     let attempt = chat["attemptId"].as_str()?;
@@ -457,7 +457,7 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
                             }
                         }
                         Ok(Request::CancelTurn { request_id, turn_id }) => {
-                            if initial["chat"]["provider"] == "antigravity"
+                            if matches!(initial["chat"]["provider"].as_str(),Some("antigravity"|"acp"))
                                 && turn.as_ref().is_some_and(|(active, _)| *active == turn_id)
                             {
                                 job_admission = false;
