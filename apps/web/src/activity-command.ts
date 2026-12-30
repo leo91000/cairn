@@ -87,6 +87,19 @@ export function fileLanguage(path: string) {
     svg: 'xml',
     xml: 'xml',
     rs: 'rust',
+    kt: 'kotlin',
+    kts: 'kotlin',
+    java: 'java',
+    go: 'go',
+    c: 'c',
+    cpp: 'cpp',
+    cs: 'csharp',
+    swift: 'swift',
+    rb: 'ruby',
+    php: 'php',
+    toml: 'ini',
+    scss: 'scss',
+    graphql: 'graphql',
     py: 'python',
     sql: 'sql',
     sh: 'bash',
@@ -94,7 +107,7 @@ export function fileLanguage(path: string) {
     zsh: 'bash',
     md: 'markdown',
   }
-  return languages[extension] ?? 'plaintext'
+  return Object.hasOwn(languages, extension) ? languages[extension]! : 'plaintext'
 }
 
 function commandWords(command: string) {

@@ -11,6 +11,7 @@ import { forkChat } from '../../../../packages/contracts/generated/forkChat'
 import { analytics } from '../analytics'
 import { api } from '../api'
 import { questionAnswerText } from '../question-answer'
+import { reviewPreview } from '../sent-review'
 import { chatPath } from '../workspace-links'
 import Modal from './Modal.vue'
 import UiButton from './UiButton.vue'
@@ -34,7 +35,7 @@ const points = computed(() => props.timeline.flatMap(({ id, source, content }) =
   if (!props.sources?.has(id))
     return []
   if (content.kind === 'userMessage') {
-    const preview = questionAnswerText(content.text, content.questionId).slice(0, 100)
+    const preview = reviewPreview(questionAnswerText(content.text, content.questionId)).slice(0, 100)
     return [{ source, label: `You · ${preview || 'Attachment'}` }]
   }
 

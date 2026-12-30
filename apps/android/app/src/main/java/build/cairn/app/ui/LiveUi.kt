@@ -599,15 +599,18 @@ fun MessageRow(
                             androidx.compose.foundation.text.selection.SelectionContainer(
                                 Modifier.align(Alignment.End)
                             ) {
-                                Text(
-                                    highlightSkills(
-                                        content,
-                                        LocalSkillNames.current,
-                                        skillMentionStyle(),
-                                    ),
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = colors.onPrimaryContainer,
-                                )
+                                val review = remember(content) { sentReview(content) }
+                                if (review != null) ReviewMessage(review)
+                                else
+                                    Text(
+                                        highlightSkills(
+                                            content,
+                                            LocalSkillNames.current,
+                                            skillMentionStyle(),
+                                        ),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = colors.onPrimaryContainer,
+                                    )
                             }
                         else
                             CompositionLocalProvider(

@@ -112,6 +112,17 @@ does not include patches. Android opens a full-screen review from the conversati
 panel, appending requested pages of the selected file to a lazy list. The web
 workbench displays one page at a time.
 
+Both clients can limit the file list to unread paths, show progress and mark
+files and lines with drafts. They group sent comments into collapsible files
+with a project, comparison, commit summary, side, line and literal excerpt.
+The queue and fork picker show summaries. The queue sheet and the shared
+web reader reuse the grouped presentation. Editing a queued message keeps
+the full source. The agent still receives the original message. Invalid envelopes display as
+plain text. The web highlights diff rows near the viewport with Highlight.js.
+Android uses the native code tokenizer in its lazy list. Both apply the same
+512-character cutoff per line, including in draft and sent excerpts.
+Longer lines remain fully readable as text.
+
 On both clients, readers mark files as read, annotate either side by line
 number, inspect moved and stale anchors, remove drafts and send a single
 batch to the agent. Provisional patches remain readable, but new comments are

@@ -34,12 +34,12 @@ internal class CodeReviewState(
     var path by mutableStateOf<String?>(null)
         private set
 
-    var lines by mutableStateOf<List<ReviewDiffLine>>(emptyList())
-        private set
+    val lines = mutableStateListOf<ReviewDiffLine>()
 
     var nextOffset by mutableStateOf<Int?>(null)
         private set
 
+    var unreadOnly by mutableStateOf(false)
     var filter by mutableStateOf("")
     val collapsed = mutableStateMapOf<String, Boolean>()
     var notes by mutableStateOf(false)
@@ -66,7 +66,7 @@ internal class CodeReviewState(
     private fun resetFile() {
         path = null
         anchor = null
-        lines = emptyList()
+        lines.clear()
         nextOffset = null
     }
 
@@ -74,6 +74,7 @@ internal class CodeReviewState(
         epoch++
         resetFile()
         detail = null
+        unreadOnly = false
         filter = ""
         collapsed.clear()
         notes = false
@@ -213,7 +214,7 @@ internal class CodeReviewState(
             }
         if (detail?.revision?.revision != revision) return@runAction
         check(page.nextOffset == null || page.nextOffset > offset)
-        lines = lines + page.lines
+        lines.addAll(page.lines)
         nextOffset = page.nextOffset
     }
 

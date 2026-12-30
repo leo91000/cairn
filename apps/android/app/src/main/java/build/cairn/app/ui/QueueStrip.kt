@@ -119,7 +119,7 @@ internal fun QueueStrip(
                         ) {
                             Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
                                 Text(
-                                    preview(message),
+                                    reviewPreview(preview(message)),
                                     style = MaterialTheme.typography.bodyMedium,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
@@ -244,7 +244,9 @@ private fun QueuedMessageSheet(
                         .verticalScroll(rememberScrollState())
                         .padding(12.dp)
                 ) {
-                    Text(text, style = MaterialTheme.typography.bodyMedium)
+                    val review = remember(text) { sentReview(text) }
+                    if (review != null) ReviewMessage(review)
+                    else Text(text, style = MaterialTheme.typography.bodyMedium)
                     if (message.attachments.isNotEmpty()) attachments(message.attachments)
                 }
             }

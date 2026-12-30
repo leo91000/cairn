@@ -55,6 +55,40 @@ abstract class QueueStripCases {
             ),
         )
 
+    @Test
+    fun queuedReviewKeepsItsPayloadAndHonorsPrivateQuestionRedaction() {
+        val hash = "b".repeat(40)
+        val note = ReviewNote("a.kt", "new", 8, "val color = 1", "Check contrast")
+        val review = SentReview("Atlas", "p", "t", "r", "turn", hash, hash, listOf(note))
+        val queued = messages[0].copy(text = reviewPrefix + Json.encodeToString(review))
+        val hidden = queued.copy(id = messages[1].id, questionId = "hidden")
+        var edited: String? = null
+        compose.setContent {
+            CairnTheme {
+                QueueStrip(
+                    pending = listOf(queued, hidden),
+                    privateQuestions = setOf("hidden"),
+                    comparisonTaskId = null,
+                    expanded = true,
+                    toggle = {},
+                    busy = false,
+                    canSteer = false,
+                    paused = true,
+                    edit = { edited = it.text },
+                    steer = { fail() },
+                    remove = {},
+                    togglePause = {},
+                    attachments = {},
+                )
+            }
+        }
+        compose.onNodeWithText("Réponse privée").assertExists()
+        compose.onNodeWithText("Revue de code · Atlas · 1 commentaire · 1 fichier").performClick()
+        compose.onNodeWithText("Check contrast").assertExists()
+        compose.onNodeWithText("Modifier").performClick()
+        compose.runOnIdle { assertEquals(queued.text, edited) }
+    }
+
     @Test fun queuedMessagesStayReadableAndOfferEveryActionFromTheSheet() = queueJourney(false)
 
     @Test fun steeringAQueuedFalsePositiveRequiresFreshConsentEvenAfterCancel() = queueJourney(true)

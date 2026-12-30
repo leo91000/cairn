@@ -33,6 +33,7 @@ import {
   X,
 } from '../icons'
 import { focusAndReveal } from '../navigation-focus'
+import { reviewPreview } from '../sent-review'
 import { iconButton } from '../ui'
 import { chatPath } from '../workspace-links'
 import ConversationSummary from './ConversationSummary.vue'
@@ -157,7 +158,7 @@ const day = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' })
 const clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 const groups = computed(() => {
   const term = query.value.trim().toLocaleLowerCase()
-  const matches = props.prompts.filter(prompt => !term || prompt.label.toLocaleLowerCase().includes(term) || clock.format(prompt.time).includes(term))
+  const matches = props.prompts.filter(prompt => !term || prompt.label.toLocaleLowerCase().includes(term) || reviewPreview(prompt.label).toLocaleLowerCase().includes(term) || clock.format(prompt.time).includes(term))
   return Map.groupBy(matches.reverse(), prompt => day.format(prompt.time))
 })
 
@@ -419,7 +420,7 @@ onMounted(() => {
             @click="chosen = prompt.key; emit('jump', prompt.key)"
           >
             <span aria-hidden="true" class="absolute top-[17px] left-2.5 size-1.5 rounded-full group-hover:bg-accent" :class="chosen === prompt.key ? 'bg-accent' : 'bg-control'" />
-            <span class="line-clamp-3 min-w-0 wrap-anywhere">{{ prompt.label }}</span>
+            <span class="line-clamp-3 min-w-0 wrap-anywhere">{{ reviewPreview(prompt.label) }}</span>
             <time class="text-xs tabular-nums text-muted">{{ clock.format(prompt.time) }}</time>
           </button>
         </section>
