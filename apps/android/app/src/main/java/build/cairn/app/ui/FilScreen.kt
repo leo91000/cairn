@@ -246,7 +246,13 @@ internal fun buildFeed(
                                     else -> "En cours"
                                 }
                             FeedKind.WAITING_CHAT -> "Reprise prévue"
-                            else -> if (chat.paused) "En pause" else statusLabel(chat.status)
+                            else ->
+                                when {
+                                    chat.paused -> "En pause"
+                                    chat.isComparison == true && chat.status == "idle" ->
+                                        "Comparaison de modèles"
+                                    else -> statusLabel(chat.status)
+                                }
                         },
                     readAt = activityAt,
                     snoozeAt = maxOf(activityAt, chat.lastActivityAt ?: 0),
