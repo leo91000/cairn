@@ -13,7 +13,7 @@ data class SwitchChatCodingAgentInput(
 ) {
     init {
         java.util.UUID.fromString(chatId)
-        require(Regex("^(codex|claude|opencode|antigravity)\$").containsMatchIn(provider))
+        require(Regex("^(codex|claude|opencode|antigravity|acp)\$").containsMatchIn(provider))
         java.util.UUID.fromString(requestId)
     }
 }

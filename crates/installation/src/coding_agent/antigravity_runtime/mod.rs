@@ -17,6 +17,7 @@ pub(crate) use turn::{PLAN_HOME, STOPPED, restricted};
 mod turn;
 
 pub use turn::run;
+pub(super) use turn::run_with_catalog;
 
 use crate::{
     config::{Config, now},

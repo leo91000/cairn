@@ -437,7 +437,7 @@ private fun AgentSettings(
     creating: Boolean,
     errors: Set<AgentSection>,
     changed: Set<AgentSection>,
-    codexModels: List<CodingAgentModel>,
+    providerModels: List<CodingAgentModel>,
     open: (AgentSection) -> Unit,
 ) {
     val agent = draft.agent
@@ -464,9 +464,12 @@ private fun AgentSettings(
             AgentSection.Engine,
             listOfNotNull(
                     providerLabel(agent.provider),
-                    agent.model.ifBlank { "modèle par défaut" },
-                    effortLabel(agent.reasoning).lowercase(),
-                    speedNote(agent.speed, agent.model, codexModels),
+                    if (agent.provider == ACP)
+                        providerModels.find { it.model == agent.model }?.displayName
+                            ?: agent.model.substringAfter('/').ifBlank { "choisir une instance" }
+                    else agent.model.ifBlank { "modèle par défaut" },
+                    effortLabel(agent.reasoning).lowercase().takeUnless { agent.provider == ACP },
+                    speedNote(agent.speed, agent.model, providerModels),
                     fallbackSummary(agent),
                 )
                 .joinToString(" · "),
@@ -513,8 +516,8 @@ internal fun AgentOverview(
     creating: Boolean,
     errors: Set<AgentSection>,
     changed: Set<AgentSection>,
-    /** Codex's catalog, to name the agent's speed as its model runs it. */
-    codexModels: List<CodingAgentModel>,
+    /** The selected provider's catalog, to name the ACP instance or Codex speed. */
+    providerModels: List<CodingAgentModel>,
     people: AgentPeople,
     grantsLoaded: Boolean,
     grantsError: String?,
@@ -524,7 +527,7 @@ internal fun AgentOverview(
     val access = agent.access
     val main = agent.id == MAIN_AGENT_ID
     if (tab == AgentTab.Settings) {
-        AgentSettings(draft, creating, errors, changed, codexModels, open)
+        AgentSettings(draft, creating, errors, changed, providerModels, open)
         return
     }
     if (main) LockedNotice()

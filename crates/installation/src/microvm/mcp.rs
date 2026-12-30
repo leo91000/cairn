@@ -22,11 +22,12 @@ pub const SOCKET: &str = "cairn-mcp.sock";
 pub(crate) const CONNECTIONS: usize = 32;
 
 /// The chat plan fields where coding agents carry MCP server URLs.
-pub(crate) const MCP_FIELDS: [&str; 5] = [
+pub(crate) const MCP_FIELDS: [&str; 6] = [
     "codexConfig",
     "claudeMcps",
     "opencodeConfig",
     "antigravityMcp",
+    "acpMcp",
     "args",
 ];
 

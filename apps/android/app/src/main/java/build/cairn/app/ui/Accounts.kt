@@ -228,6 +228,12 @@ internal fun reconnectLabel(account: Account, short: Boolean = false): String =
         else -> "Reconnecter"
     }
 
+internal fun accountRemovalMessage(account: Account): String =
+    if (account.provider == ACP)
+        "La clé enregistrée sera supprimée. Les conversations liées à cette instance ne pourront plus reprendre. Pour suspendre temporairement les nouvelles exécutions, désactivez « Utiliser pour les nouvelles exécutions »."
+    else
+        "Ses identifiants sont supprimés du serveur. Les exécutions ${providerLabel(account.provider)} utiliseront vos autres comptes."
+
 /** One usage window as the page shows it. */
 internal class UsageWindow(val label: String, val remaining: Double, val resetsAt: Long?)
 
@@ -424,7 +430,7 @@ internal fun AccountPage(
     if (removing)
         Confirm(
             "Retirer ${account.name} ?",
-            "Ses identifiants sont supprimés du serveur. Les exécutions ${providerLabel(account.provider)} utiliseront vos autres comptes.",
+            accountRemovalMessage(account),
             state.busy,
             state.error,
             { removing = false },
@@ -614,6 +620,8 @@ internal fun usageNotes(account: Account, none: Boolean): List<String> = buildLi
                 account.state == "pending" ->
                     "Terminez la connexion pour voir l’usage de ce compte."
                 account.usage?.error != null -> account.usage.error
+                account.provider == ACP ->
+                    "Consultez votre consommation auprès du fournisseur du modèle."
                 account.provider == "antigravity" ->
                     if (account.modelProvider == "google")
                         quotaNotice.ifEmpty { prerequisite }
@@ -694,6 +702,73 @@ private fun AccountKeyField(
     )
 }
 
+private val ApiKeyProvider.qualificationOnly: Boolean
+    get() = id.startsWith("qualification-only-")
+
+private val ApiKeyProvider.acpLabel: String
+    get() = if (qualificationOnly) "$name · En qualification, connexion indisponible" else name
+
+/** Only offers profiles from the installation. Changing a key keeps the exact profile. */
+@Composable
+private fun AcpProfilePicker(
+    profiles: List<ApiKeyProvider>,
+    selected: String,
+    replacing: Boolean,
+    busy: Boolean,
+    loading: Boolean,
+    choose: (String) -> Unit,
+) {
+    if (loading) {
+        LinearProgressIndicator(Modifier.fillMaxWidth())
+        return
+    }
+    val current = profiles.find { it.id == selected }
+    if (replacing) {
+        Note(current?.acpLabel ?: "Ce profil ACP n’est plus autorisé. La clé reste inchangée.")
+        return
+    }
+    if (profiles.isEmpty()) {
+        Note("Aucun moteur ACP autorisé sur cette installation.")
+        return
+    }
+    var query by remember { mutableStateOf("") }
+    Note("Choisissez un moteur autorisé par le propriétaire. La recherche ne télécharge rien.")
+    fun matches(profile: ApiKeyProvider, query: String) =
+        query.trim().split(Regex("\\s+")).all { word ->
+            profile.name.contains(word, ignoreCase = true) ||
+                profile.id.contains(word, ignoreCase = true)
+        }
+    SearchField("Rechercher un moteur ACP", query, Modifier.testTag("acp-search")) {
+        if (!busy) {
+            query = it
+            if (current != null && !matches(current, it)) choose("")
+        }
+    }
+    val shown = profiles.filter { matches(it, query) }
+    if (shown.isEmpty()) Note("Aucun moteur trouvé.")
+    shown.forEach { profile ->
+        val selectable = !busy && !profile.qualificationOnly
+        Surface(
+            selected = profile.id == selected,
+            enabled = selectable,
+            onClick = {
+                if (selectable && profile.id != selected) choose(profile.id)
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = profile.id == selected, onClick = null, enabled = selectable)
+                Text(
+                    profile.acpLabel,
+                    Modifier.weight(1f).padding(8.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+    }
+    Note(ACP_COMPATIBILITY)
+}
+
 /**
  * Adds an account or signs one in again, with the same steps for every coding agent: the beacon
  * page opens in the browser and this sheet follows until the account is verified.
@@ -711,33 +786,35 @@ internal fun AccountSignInSheet(
 ) {
     var provider by remember { mutableStateOf(initialProvider ?: "codex") }
     var name by remember { mutableStateOf(account?.name.orEmpty()) }
-    var apiKey by remember { mutableStateOf("") }
-    var modelProvider by remember { mutableStateOf(account?.modelProvider ?: "opencode") }
-    var keyProviders by remember { mutableStateOf<List<ApiKeyProvider>>(emptyList()) }
-    var providerError by remember { mutableStateOf("") }
-    var loadingProviders by remember { mutableStateOf(false) }
-    var providerMenu by remember { mutableStateOf(false) }
+    var apiKey by remember(provider) { mutableStateOf("") }
+    var modelProvider by
+        remember(provider) {
+            mutableStateOf(account?.modelProvider ?: if (provider == ACP) "" else "opencode")
+        }
+    var keyProviders by remember(provider) { mutableStateOf<List<ApiKeyProvider>>(emptyList()) }
+    var providerError by remember(provider) { mutableStateOf("") }
+    var loadingProviders by remember(provider) { mutableStateOf(false) }
+    var providerMenu by remember(provider) { mutableStateOf(false) }
     // Google Cloud credentials never enter saved instance state either.
-    var credentials by remember { mutableStateOf("") }
-    var project by remember { mutableStateOf("") }
-    var location by remember { mutableStateOf("") }
+    var credentials by remember(provider) { mutableStateOf("") }
+    var project by remember(provider) { mutableStateOf("") }
+    var location by remember(provider) { mutableStateOf("") }
     val agent = codingAgent(provider)
+    val acp = provider == ACP
     // Antigravity offers its connection kinds natively: a key, Google Cloud or a Google account.
     val antigravity = agent.accountSignIn
     val googleCloud = antigravity && modelProvider == GOOGLE_CLOUD
     val usesKey = agent.apiKeys && !(antigravity && modelProvider == GOOGLE_ACCOUNT)
+    val acpApproved = acp && keyProviders.any { it.id == modelProvider && !it.qualificationOnly }
     val keyReady =
         when {
             googleCloud ->
                 credentials.isNotBlank() && googleCloudCredentialsError(credentials) == null
+            acp -> name.isNotBlank() && !loadingProviders && acpApproved && apiKey.isNotBlank()
             antigravity -> apiKey.isNotBlank()
             else -> !loadingProviders && keyProviders.isNotEmpty() && apiKey.isNotBlank()
         }
     LaunchedEffect(provider) {
-        apiKey = ""
-        credentials = ""
-        providerError = ""
-        keyProviders = emptyList()
         if (antigravity && antigravityConnections.none { it.first == modelProvider })
             modelProvider = GEMINI_KEY
         loadingProviders = agent.apiKeys && !antigravity
@@ -755,7 +832,7 @@ internal fun AccountSignInSheet(
                             is AccountProvidersOutput.B -> error(result.message)
                         }
                     }
-                if (keyProviders.none { it.id == modelProvider })
+                if (!acp && keyProviders.none { it.id == modelProvider })
                     modelProvider = keyProviders.firstOrNull()?.id.orEmpty()
             } catch (e: CancellationException) {
                 throw e
@@ -810,7 +887,8 @@ internal fun AccountSignInSheet(
                 // The choices below already name what Antigravity accepts.
                 if (flow == null && !antigravity)
                     Text(
-                        if (usesKey) "Une clé API par fournisseur de modèles."
+                        if (acp) "Chaque instance ACP associe un moteur précis à sa propre clé."
+                        else if (usesKey) "Une clé API par fournisseur de modèles."
                         else "Votre mot de passe reste chez ${agent.vendor}.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -836,7 +914,7 @@ internal fun AccountSignInSheet(
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it.take(100) },
-                        label = { Text("Nom") },
+                        label = { Text(if (acp) "Nom de l’instance" else "Nom") },
                         placeholder = { Text("ex. Travail") },
                         singleLine = true,
                         enabled = !state.busy && account == null,
@@ -881,50 +959,62 @@ internal fun AccountSignInSheet(
                     } else if (usesKey) {
                         if (providerError.isNotBlank())
                             Text(providerError, color = MaterialTheme.colorScheme.error)
-                        ExposedDropdownMenuBox(
-                            expanded = providerMenu,
-                            onExpandedChange = {
-                                if (!state.busy && !loadingProviders && account == null)
-                                    providerMenu = it
-                            },
-                        ) {
-                            OutlinedTextField(
-                                value =
-                                    keyProviders.find { it.id == modelProvider }?.name
-                                        ?: modelProvider,
-                                onValueChange = {},
-                                readOnly = true,
-                                label = { Text("Fournisseur du modèle") },
-                                trailingIcon = {
-                                    ExposedDropdownMenuDefaults.TrailingIcon(providerMenu)
-                                },
-                                enabled = !state.busy && !loadingProviders && account == null,
-                                modifier =
-                                    Modifier.fillMaxWidth()
-                                        .menuAnchor(
-                                            ExposedDropdownMenuAnchorType.PrimaryNotEditable
-                                        ),
-                            )
-                            ExposedDropdownMenu(
-                                expanded = providerMenu,
-                                onDismissRequest = { providerMenu = false },
+                        if (acp) {
+                            AcpProfilePicker(
+                                keyProviders,
+                                modelProvider,
+                                account != null,
+                                state.busy,
+                                loadingProviders,
                             ) {
-                                keyProviders.forEach { item ->
-                                    DropdownMenuItem(
-                                        text = { Text(item.name) },
-                                        onClick = {
-                                            modelProvider = item.id
-                                            apiKey = ""
-                                            providerMenu = false
-                                        },
-                                    )
+                                modelProvider = it
+                                apiKey = ""
+                            }
+                        } else
+                            ExposedDropdownMenuBox(
+                                expanded = providerMenu,
+                                onExpandedChange = {
+                                    if (!state.busy && !loadingProviders && account == null)
+                                        providerMenu = it
+                                },
+                            ) {
+                                OutlinedTextField(
+                                    value =
+                                        keyProviders.find { it.id == modelProvider }?.name
+                                            ?: modelProvider,
+                                    onValueChange = {},
+                                    readOnly = true,
+                                    label = { Text("Fournisseur du modèle") },
+                                    trailingIcon = {
+                                        ExposedDropdownMenuDefaults.TrailingIcon(providerMenu)
+                                    },
+                                    enabled = !state.busy && !loadingProviders && account == null,
+                                    modifier =
+                                        Modifier.fillMaxWidth()
+                                            .menuAnchor(
+                                                ExposedDropdownMenuAnchorType.PrimaryNotEditable
+                                            ),
+                                )
+                                ExposedDropdownMenu(
+                                    expanded = providerMenu,
+                                    onDismissRequest = { providerMenu = false },
+                                ) {
+                                    keyProviders.forEach { item ->
+                                        DropdownMenuItem(
+                                            text = { Text(item.name) },
+                                            onClick = {
+                                                modelProvider = item.id
+                                                apiKey = ""
+                                                providerMenu = false
+                                            },
+                                        )
+                                    }
                                 }
                             }
-                        }
                         AccountKeyField(
                             apiKey,
                             "Clé API",
-                            enabled = !state.busy && !loadingProviders,
+                            enabled = !state.busy && !loadingProviders && (!acp || acpApproved),
                             help =
                                 (if (modelProvider == "opencode-go")
                                     "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."
@@ -935,7 +1025,10 @@ internal fun AccountSignInSheet(
                             apiKey = it
                         }
                         Note(
-                            "Chiffrée sur votre installation. L’offre et le solde du fournisseur s’appliquent."
+                            if (acp)
+                                "La clé est chiffrée sur votre installation. Le moteur la reçoit lors de l’exécution. Choisissez un moteur de confiance. Les identifiants d’Antigravity ne sont pas réutilisés."
+                            else
+                                "Chiffrée sur votre installation. L’offre et le solde du fournisseur s’appliquent."
                         )
                     }
                     fun submit() = vm.perform {
@@ -983,6 +1076,7 @@ internal fun AccountSignInSheet(
                         if (googleCloud)
                             if (account == null) "Enregistrer les identifiants"
                             else "Remplacer les identifiants"
+                        else if (acp && account == null) "Préparer et connecter"
                         else if (usesKey)
                             if (account == null) "Enregistrer la clé API"
                             else "Remplacer la clé API"
@@ -994,7 +1088,7 @@ internal fun AccountSignInSheet(
                         enabled = !state.busy && (!usesKey || keyReady),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        submit()
+                        if (!acp || keyReady) submit()
                     }
                 }
                 flow.state == "failed" -> {

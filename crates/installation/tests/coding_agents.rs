@@ -49,10 +49,26 @@ fn adapters_preserve_native_mcp_permissions_and_thread_credentials() {
         },
     );
     for provider in Provider::ALL {
+        let limited = if provider == Provider::Acp {
+            assert!(
+                provider
+                    .adapter()
+                    .mcp_configuration(&configuration)
+                    .is_err()
+            );
+            configuration.servers.remove("cairn_selected")
+        } else {
+            None
+        };
         let native = provider
             .adapter()
             .mcp_configuration(&configuration)
             .unwrap();
+        if let Some(server) = limited {
+            configuration
+                .servers
+                .insert("cairn_selected".into(), server);
+        }
         let chat = provider.adapter().chat_mcp(&native);
         match provider {
             Provider::Codex => {
@@ -113,6 +129,19 @@ fn adapters_preserve_native_mcp_permissions_and_thread_credentials() {
                 assert_eq!(native["permission"]["cairn_selected_*"], "deny");
                 assert_eq!(native["permission"]["cairn_selected_read"], "allow");
                 assert!(native["permission"].get("cairn_selected_write").is_none());
+            }
+            Provider::Acp => {
+                let servers = chat["acpMcp"].as_array().unwrap();
+                assert_eq!(servers.len(), 3);
+                let workspace = servers
+                    .iter()
+                    .find(|s| s["name"] == "cairn_workspace")
+                    .unwrap();
+                assert_eq!(
+                    workspace["headers"][0]["value"],
+                    "Bearer synthetic-run-token"
+                );
+                assert_eq!(servers[0]["command"], "cairn");
             }
             Provider::Antigravity => {
                 let workspace = &chat["antigravityMcp"]["mcpServers"]["cairn_workspace"];
@@ -196,7 +225,11 @@ fn engine_configuration_and_validation_do_not_depend_on_the_other_engine() {
         let adapter = provider.adapter();
         let mut isolated_config = config.clone();
         adapter.set_binary(&mut isolated_config, "fixture-native-cli".into());
-        assert_eq!(adapter.binary(&isolated_config), "fixture-native-cli");
+        if provider == Provider::Acp {
+            assert_eq!(adapter.binary(&isolated_config), "acp");
+        } else {
+            assert_eq!(adapter.binary(&isolated_config), "fixture-native-cli");
+        }
         let home = adapter.state_home(root.path(), true);
         let mut environment = cairn_installation::process::Environment::from([
             ("OPENAI_API_KEY".into(), "synthetic-openai-key".into()),
@@ -233,6 +266,10 @@ fn engine_configuration_and_validation_do_not_depend_on_the_other_engine() {
                 assert_eq!(environment["OPENCODE_AUTH_CONTENT"], "{}");
                 assert!(adapter.validate_agent(&json!({ "provider": "opencode", "model": "openrouter/anthropic/claude-sonnet", "access": { "sandbox": "read-only" } })).is_err());
                 assert!(adapter.validate_agent(&json!({ "provider": "opencode", "model": "openrouter/anthropic/claude-sonnet" })).is_ok());
+            }
+            Provider::Acp => {
+                assert_eq!(environment["CAIRN_ACP_HOME"], home.to_string_lossy());
+                assert!(adapter.validate_agent(&json!({"model":"bogus"})).is_err());
             }
             Provider::Antigravity => {
                 assert_eq!(

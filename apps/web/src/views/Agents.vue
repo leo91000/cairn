@@ -38,6 +38,7 @@ import {
   Plus,
   Trash2,
 } from '../icons'
+import { modelCatalogs } from '../models'
 import { identityColor } from '../signal'
 import {
   buttonBase,
@@ -48,12 +49,23 @@ import {
 import { workspaceFilKey } from '../workspace-actions'
 
 const shell = inject(workspaceFilKey, undefined)
+watch(() => state.agents.some(agent => agent.provider === 'acp'), (hasAcp) => {
+  if (hasAcp)
+    void modelCatalogs.acp.load()
+}, { immediate: true })
+
+function modelLabel(agent: Agent) {
+  if (agent.provider === 'acp')
+    return modelCatalogs.acp.catalog.models.find(item => item.model === agent.model)?.displayName || agent.model.split('/').at(-1)
+  return agent.model || 'Provider default'
+}
+
 // The main agent first, each with what it is doing now.
 const agentCards = computed(() => {
   const statuses = shell ? agentStatuses(shell.fil.value) : undefined
   return [...state.agents]
     .sort((a, b) => Number(b.id === MAIN_AGENT_ID) - Number(a.id === MAIN_AGENT_ID))
-    .map(agent => ({ ...agent, status: statuses?.get(agent.id) }))
+    .map(agent => ({ ...agent, status: statuses?.get(agent.id), modelLabel: modelLabel(agent) }))
 })
 const pluginGrantSummaries = ref<Record<string, 'loading' | 'selected' | 'none' | 'unavailable'>>({})
 let pluginGrantSummaryGeneration = 0
@@ -156,7 +168,7 @@ async function remove(agentId: string) {
                 v-if="state.installationRole === 'owner'"
                 :to="`/agents/${agent.id}`"
                 class="block max-w-full truncate after:absolute after:inset-0 after:z-1 after:rounded-[18px] hover:text-accent focus-visible:outline-none focus-visible:after:outline-2 focus-visible:after:-outline-offset-2 focus-visible:after:outline-accent"
-                :title="[agent.name, agent.description, agent.model].filter(Boolean).join('\n')"
+                :title="[agent.name, agent.description, agent.model ? agent.modelLabel : ''].filter(Boolean).join('\n')"
               >
                 {{ agent.name }}
               </RouterLink>
@@ -193,7 +205,7 @@ async function remove(agentId: string) {
         </div>
         <div class="mt-auto flex min-w-0 items-end gap-3">
           <p class="grid min-w-0 flex-1 gap-0.5 text-xs text-muted">
-            <span class="truncate" :title="agent.model || 'Provider default'">{{ `${codingAgents[agent.provider || 'codex'].label} · ${agent.model || 'Provider default'}` }}</span>
+            <span class="truncate" :title="agent.modelLabel">{{ `${codingAgents[agent.provider || 'codex'].label} · ${agent.modelLabel}` }}</span>
             <span>{{ agentAccessText(agent) }}</span>
           </p>
           <NewConversationLink

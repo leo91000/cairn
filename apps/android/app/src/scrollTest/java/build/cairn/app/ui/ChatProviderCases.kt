@@ -302,7 +302,7 @@ abstract class ChatProviderCases {
 
     @Test
     fun openCodeConversationKeepsItsInheritedSelectionAcrossRecreation() {
-        withOpenCodeConversation { sent, _, restoration, _ ->
+        withModelConversation { sent, _, restoration, _ ->
             compose
                 .onNodeWithTag("model-picker")
                 .assert(hasContentDescription("DeepSeek · effort élevé", substring = true))
@@ -346,7 +346,7 @@ abstract class ChatProviderCases {
                 speed = "",
                 reason = "usage",
             )
-        withOpenCodeConversation(fallback = first) { sent, _, _, _ ->
+        withModelConversation(fallback = first) { sent, _, _, _ ->
             compose.onNodeWithText("Suite sur OpenCode").assertIsDisplayed()
             compose.onNodeWithText("Codex a atteint sa limite d’utilisation.").assertIsDisplayed()
             compose.onNodeWithContentDescription("Revenir à Codex").performClick()
@@ -368,7 +368,7 @@ abstract class ChatProviderCases {
     fun movingToTheFallbackKeepsAnotherModelChosenForTheNextMessage() {
         val chosen = CountDownLatch(1)
         val reads = AtomicInteger()
-        withOpenCodeConversation(
+        withModelConversation(
             codingAgent = {
                 // The first answer finds a model already chosen for the next message.
                 chosen.await(20, TimeUnit.SECONDS)
@@ -391,7 +391,7 @@ abstract class ChatProviderCases {
 
     @Test
     fun openCodePrivacyRefusalOffersRetrySettingsAndANewConversation() {
-        withOpenCodeConversation("OpenCode Go requires Global regions for this model.") {
+        withModelConversation("OpenCode Go requires Global regions for this model.") {
             _,
             retries,
             _,
@@ -414,10 +414,32 @@ abstract class ChatProviderCases {
         }
     }
 
-    private fun withOpenCodeConversation(
+    @Test
+    fun acpRunningConversationQueuesAndDoesNotOfferEngineOrInstanceSwitches() {
+        withModelConversation(acpRunning = true) { sent, _, _, _ ->
+            compose.onNodeWithTag("model-picker").performClick()
+            compose.onNodeWithText("Codex").assertDoesNotExist()
+            compose.onNodeWithText("Personal Fast").assertDoesNotExist()
+            compose.onNodeWithText("Work Pro").assertExists()
+            compose.onNodeWithText("Terminé").performClick()
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithTag("model-settings-sheet").fetchSemanticsNodes().isEmpty()
+            }
+            compose.onNode(hasSetTextAction()).performTextInput("Continue")
+            compose.onNodeWithContentDescription("Envoyer maintenant").assertDoesNotExist()
+            compose.onNodeWithContentDescription("Ajouter à la file").assertExists()
+            clickSend(10000)
+            compose.waitUntil(10000) { sent.isNotEmpty() }
+            assertEquals("acp", sent.single()["provider"]?.jsonPrimitive?.content)
+            assertEquals("queue", sent.single()["mode"]?.jsonPrimitive?.content)
+        }
+    }
+
+    private fun withModelConversation(
         error: String? = null,
         fallback: build.cairn.contracts.ChatFallback? = null,
         codingAgent: (() -> String)? = null,
+        acpRunning: Boolean = false,
         exercise:
             (
                 List<JsonObject>,
@@ -437,6 +459,7 @@ abstract class ChatProviderCases {
                     chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status =
                         when {
+                            acpRunning -> "running"
                             codingAgent != null -> "queued"
                             error == null -> "succeeded"
                             else -> "failed"
@@ -446,11 +469,14 @@ abstract class ChatProviderCases {
                     snapshot =
                         Snapshot(
                             agent =
-                                agent.copy(
-                                    provider = "opencode",
-                                    model = "auto/deepseek-v4-1-flash",
-                                    reasoning = "high",
-                                ),
+                                if (acpRunning)
+                                    agent.copy(provider = ACP, model = "work/fast", reasoning = "")
+                                else
+                                    agent.copy(
+                                        provider = "opencode",
+                                        model = "auto/deepseek-v4-1-flash",
+                                        reasoning = "high",
+                                    ),
                             task =
                                 build.cairn.contracts.ConversationTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
@@ -500,6 +526,8 @@ abstract class ChatProviderCases {
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListAgentsOutput(listOf(agent))
                                     )
+                                "/api/installations/fixture/api/acp/models" ->
+                                    """{"connected":true,"models":[{"model":"work/fast","displayName":"Work Fast"},{"model":"personal/fast","displayName":"Personal Fast"},{"model":"work/pro","displayName":"Work Pro"}]}"""
                                 "/api/installations/fixture/api/opencode/models" ->
                                     """{"connected":true,"models":[{"model":"auto/gpt-5-6-luna","displayName":"GPT 5.6 Luna","isDefault":true},{"model":"auto/deepseek-v4-1-flash","displayName":"DeepSeek","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}"""
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/messages" -> {
@@ -543,7 +571,10 @@ abstract class ChatProviderCases {
                 compose
                     .onAllNodes(
                         hasTestTag("model-picker") and
-                            hasContentDescription("DeepSeek", substring = true)
+                            hasContentDescription(
+                                if (acpRunning) "Work Fast" else "DeepSeek",
+                                substring = true,
+                            )
                     )
                     .fetchSemanticsNodes()
                     .isNotEmpty()

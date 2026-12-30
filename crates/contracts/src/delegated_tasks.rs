@@ -29,7 +29,7 @@ pub struct DelegateTaskInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     #[ts(optional)]
     pub provider: Option<AgentProvider>,
@@ -146,7 +146,7 @@ pub struct DelegatedTask {
     pub project_id: Option<String>,
     #[schemars(
         with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
+        pattern("^(codex|claude|opencode|antigravity|acp)$")
     )]
     pub provider: Option<AgentProvider>,
     pub model: Option<String>,
