@@ -1456,6 +1456,65 @@ async fn trial_controls_do_not_survive_selection_as_automatic_input() {
 }
 
 #[tokio::test]
+async fn paused_trials_keep_stop_available_during_a_pending_provider_switch() {
+    let f = Fixture::new("local").await;
+    let started = launch(&f).await;
+    let [a, b] = candidates(&started);
+    let parent = &started["chatId"];
+    f.s.chat_tick(&HashSet::new()).await.unwrap();
+    finish(&f.s, &a, RunStatus::Failed, "").await;
+    finish(&f.s, &b, RunStatus::Succeeded, "").await;
+
+    let child = a.clone();
+    let root = text(&started, "chatId").to_owned();
+    f.s.store
+        .transaction(move |db| {
+            chats::pause_in(db, &child, true)?;
+            assert!(view(db, &root)?.candidates[0].can_retry);
+
+            let run = db.run(&child)?.unwrap();
+            db.save_engine_switch(&chats::engine_switch::EngineSwitch {
+                chat_id: child.clone(),
+                request_id: id(),
+                turn_id: text(&run["chatExecution"], "messageId").into(),
+                provider: "claude".into(),
+                model: "claude-sonnet-5".into(),
+                pending: true,
+                error: None,
+                retry_at: None,
+                receipt_expires_at: now() + 60_000,
+                current_expires_at: None,
+            })?;
+            db.change_run(&child, RunChanges::cancel_requested_at(Some(now())))?;
+            assert_eq!(authorize_retry(db, &root, &child).unwrap_err().status, 409);
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let pair = read(&f.s, parent).await;
+    assert_eq!(pair["candidates"][0]["state"], "queued");
+    assert_eq!(pair["candidates"][0]["queuePaused"], true);
+    assert_ne!(pair["candidates"][0]["canRetry"], true);
+    assert_ne!(pair["candidates"][0]["canChoose"], true);
+    let stopped = call(
+        &f.s,
+        "update_model_comparison",
+        json!({ "action": "stop", "chatId": parent }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stopped["stopped"], true);
+    f.s.store
+        .read(move |db| {
+            assert!(!chats::coding_agent::pending_for_run(db, &a)?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn a_switch_is_an_intervention_but_not_proof_of_delivery() {
     let f = Fixture::new("local").await;
     let started = launch(&f).await;

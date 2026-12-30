@@ -709,12 +709,17 @@ fn result(
     let run = db.run(id)?;
     let status = chats::conversation_status(db, &chat, run.as_ref())?;
     let error = super::task_error(db, &chat, run.as_ref())?;
-    // A paused follow-up queue does not interrupt an executing turn.
-    let running = run
-        .as_ref()
-        .and_then(cairn_contracts::RunStatus::of)
-        .is_some_and(cairn_contracts::RunStatus::is_active)
-        || working(db, &chat)?;
+    // Pausing follow-ups leaves the current turn and its recovery active.
+    // In particular a pending provider switch can outlive a failed run.
+    let running = if chat.paused {
+        run.as_ref().is_some_and(|run| {
+            run["recoveryPending"] == true
+                || cairn_contracts::RunStatus::of(run)
+                    .is_some_and(cairn_contracts::RunStatus::is_active)
+        }) || crate::worker::control::pending_continuation(db, id)?
+    } else {
+        working(db, &chat)?
+    };
     let questions = db.pending_question_summary(id)?.0;
     let messages = db.conversation_messages(id)?;
     out.intervened = trial["intervened"] == true
@@ -1047,6 +1052,11 @@ fn authorize_retry(db: &Db<'_>, root: &str, child: &str) -> Result<()> {
     if parent.paused || record.chosen.is_some() || trial["stopped"] == true {
         return Err(Error::conflict(
             "The trial was stopped or the comparison closed.",
+        ));
+    }
+    if crate::worker::control::pending_continuation(db, child)? {
+        return Err(Error::conflict(
+            "A continuation of this trial is already pending.",
         ));
     }
     Ok(())
