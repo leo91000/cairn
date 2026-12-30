@@ -843,9 +843,6 @@ impl Session {
     pub async fn dispatch(&mut self, prompt: PreparedRequest) -> Result<()> {
         self.stderr.reset();
         let id = self.client.dispatch(prompt).await?;
-        if let Some(guard) = &mut self.catalog {
-            guard.begin_stream();
-        }
         self.pending = Some(Prompt {
             id,
             answer: String::new(),
@@ -1050,10 +1047,7 @@ impl Session {
                     && [&update["_meta"], &metadata]
                         .iter()
                         .any(|meta| meta["retry"] == true && meta["reset"] == true);
-                if let Some(guard) = &mut self.catalog {
-                    if reset {
-                        guard.begin_stream();
-                    }
+                if let Some(guard) = &self.catalog {
                     guard.observe(&update)?;
                 }
                 let step = match text(&update, "sessionUpdate") {

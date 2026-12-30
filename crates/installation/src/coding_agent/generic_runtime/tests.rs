@@ -37,24 +37,6 @@ fn a_streamed_key_split_between_deltas_stays_private() {
 }
 
 #[tokio::test]
-async fn gemini_trust_is_scoped_and_excludes_workspace_overrides() {
-    let root = tempfile::tempdir().unwrap();
-    let home = root.path().join("home");
-    let cwd = root.path().canonicalize().unwrap().join("work");
-    std::fs::create_dir(&cwd).unwrap();
-    prepare_gemini(&home, &cwd).await.unwrap();
-    let folders: Value =
-        serde_json::from_slice(&std::fs::read(home.join(".gemini/trustedFolders.json")).unwrap())
-            .unwrap();
-    assert_eq!(folders, json!({ (cwd.to_string_lossy()): "TRUST_FOLDER" }));
-    std::fs::create_dir(cwd.join(".gemini")).unwrap();
-    assert!(prepare_gemini(&home, &cwd).await.is_err());
-    std::fs::remove_dir(cwd.join(".gemini")).unwrap();
-    std::fs::write(root.path().join(".env"), "").unwrap();
-    assert!(prepare_gemini(&home, &cwd).await.is_err());
-}
-
-#[tokio::test]
 async fn vibe_refreshes_tool_descriptors_without_discarding_history() {
     let home = tempfile::tempdir().unwrap();
     let logs = home.path().join(".vibe/logs");
@@ -126,7 +108,7 @@ fn capabilities() -> Value {
             "loadSession": true,
             "mcpCapabilities": { "http": true },
         },
-        "authMethods": [{ "id": "gemini-api-key" }],
+        "authMethods": [{ "id": "interactive" }],
     })
 }
 
@@ -153,7 +135,6 @@ async fn negotiate(
                     assert!(params["clientInfo"]["version"].is_string());
                     assert_eq!(params["clientCapabilities"], json!({}));
                 }
-                "authenticate" => assert_eq!(params, &json!({ "methodId": "gemini-api-key" })),
                 "session/new" | "session/load" | "session/resume" => {
                     assert_eq!(params["cwd"], plan["cwd"]);
                     assert_eq!(params["mcpServers"], plan["acpMcp"]);
@@ -197,7 +178,7 @@ async fn negotiate(
         } else {
             vec!["large".to_owned(), "small".to_owned(), "default".to_owned()]
         };
-        let result = configure(&mut client, &plan, profile, model, &models, saved).await;
+        let result = configure(&mut client, &plan, model, &models, saved).await;
         drop(client);
         result
     };
@@ -210,25 +191,16 @@ async fn negotiate(
 }
 
 #[tokio::test]
-async fn gemini_authenticates_the_leased_key_and_selects_an_offered_legacy_model() {
-    let id = negotiate("gemini", "flash", "", vec![
+async fn local_profile_selects_an_offered_legacy_model_without_interactive_auth() {
+    let id = negotiate("local", "small", "", vec![
         ("initialize", capabilities()),
-        ("authenticate", json!({})),
         ("session/new", json!({
             "sessionId": "session-1",
-            "models": { "currentModelId": "auto", "availableModels": [{ "modelId": "flash" }] },
+            "models": { "currentModelId": "large", "availableModels": [{ "modelId": "small" }] },
         })),
         ("session/set_model", json!({})),
     ]).await.unwrap();
     assert_eq!(id, "session-1");
-
-    let mut no_key = capabilities();
-    no_key["authMethods"] = json!([{ "id": "oauth-personal" }]);
-    assert!(
-        negotiate("gemini", "default", "", vec![("initialize", no_key)])
-            .await
-            .is_err()
-    );
 }
 
 #[tokio::test]
@@ -827,84 +799,17 @@ async fn explicit_default_on_reopen_cannot_silently_keep_the_previous_model() {
 }
 
 #[test]
-fn gemini_model_usage_and_configuration_reports_must_match_an_explicit_choice() {
-    let mut guard = ModelGuard {
+fn configuration_reports_must_match_an_explicit_choice() {
+    let guard = ModelGuard {
         expected: "large".into(),
         approved: vec!["large".into(), "small".into()],
-        gemini: true,
-        visible_answer: false,
-        final_usage: false,
     };
     for update in [
-        json!({"_meta":{"quota":{"model_usage":[{"model":"small"}]}}}),
         json!({"configOptions":[{"category":"model","currentValue":"small"}]}),
         json!({"modelId":"small"}),
     ] {
-        guard.expected = "large".into();
         assert!(guard.check(&update).unwrap_err().message.contains("small"));
-        guard.expected = "auto".into();
-        guard.check(&update).unwrap();
     }
-}
-
-#[test]
-fn gemini_does_not_confirm_a_failed_stream_with_an_empty_usage_report() {
-    let mut report = json!({
-        "stopReason": "end_turn",
-        "usage": {"inputTokens": 0, "outputTokens": 0, "totalTokens": 0},
-        "_meta": {"quota": {"model_usage": []}},
-    });
-    let mut guard = ModelGuard {
-        approved: vec!["auto".into()],
-        expected: "auto".into(),
-        gemini: true,
-        visible_answer: false,
-        final_usage: false,
-    };
-    assert!(guard.check(&report).is_err());
-    report["usage"] = json!({"inputTokens": 1, "outputTokens": 2, "totalTokens": 3});
-    assert!(guard.check(&report).is_err());
-    report["_meta"]["quota"]["model_usage"] = json!([{"model": "native"}]);
-    let finished = json!({"sessionUpdate": "usage_update", "used": 3});
-    let answer = json!({
-        "sessionUpdate": "agent_message_chunk",
-        "content": {"type": "text", "text": "Visible reply"},
-    });
-    let whitespace = json!({
-        "sessionUpdate": "agent_message_chunk",
-        "content": {"type": "text", "text": "  "},
-    });
-    guard.observe(&finished).unwrap();
-    assert!(guard.check(&report).is_err());
-    guard.observe(&answer).unwrap();
-    assert!(guard.check(&report).is_err());
-    guard.observe(&finished).unwrap();
-    guard.check(&report).unwrap();
-
-    // A SAFETY response can still finish with positive input usage and
-    // cumulative output from before a tool or a replacement stream.
-    for boundary in [
-        "tool_call",
-        "tool_call_update",
-        "agent_thought_chunk",
-        "retry",
-    ] {
-        if boundary == "retry" {
-            guard.begin_stream();
-        } else {
-            guard.observe(&json!({"sessionUpdate": boundary})).unwrap();
-        }
-        guard.observe(&whitespace).unwrap();
-        guard.observe(&finished).unwrap();
-        assert!(guard.check(&report).is_err());
-        guard.observe(&answer).unwrap();
-        guard.observe(&whitespace).unwrap();
-        assert!(guard.check(&report).is_err());
-        guard.observe(&finished).unwrap();
-        guard.check(&report).unwrap();
-    }
-    report["usage"] = json!({"inputTokens": 10, "outputTokens": 0, "totalTokens": 10});
-    assert!(guard.check(&report).is_err());
 }
 
 #[test]

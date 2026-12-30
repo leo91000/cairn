@@ -7,7 +7,6 @@ with a provider API key. Use a distinct name for each connection.
 
 | Pinned profile | Credential | Selected model | Reopen |
 | --- | --- | --- | --- |
-| [Google Gemini CLI 0.74.1](https://github.com/google-gemini/gemini-cli/releases/tag/v0.74.1) | Gemini developer API key | Auto or a listed Gemini model | ACP load |
 | [Mistral Vibe 3.2.9](https://github.com/mistralai/mistral-vibe/releases/tag/v3.2.9) | Mistral API key | Mistral Large 4 | ACP resume or load |
 | [Kiro CLI 3.14.0](https://kiro.dev/docs/cli/authentication/) | Qualification only | Default, v2 engine | ACP new and load verified |
 
@@ -16,9 +15,6 @@ discovery and prompts remain unqualified. The catalog shows the release with
 a reserved `qualification-only-` prefix and disables connection. Neither the
 catalog entry nor its unprefixed version can authorize a run.
 
-Gemini CLI has its own private home and vault entry. It never uses an Antigravity
-connection. Gemini trusts the canonical working directory for MCP only
-when neither that directory nor a parent contains `.env` or `.gemini` overrides.
 Vibe refreshes its MCP descriptor cache before resuming so tool discovery uses
 the current grant. The CLI authenticates when the turn starts. Connecting checks the
 key's format and distribution integrity. It cannot verify an entitlement offline.
@@ -53,15 +49,15 @@ When the manager reports an ongoing download, retry Connect after it finishes.
 That background operation holds only the public distribution, never a key.
 
 To restrict releases, place an administrator-maintained JSON file at
-`DATA_DIR/acp-policy.json` on the manager. With no file all three built-in
-releases are available. An empty allow list disables all built-ins. An invalid
+`DATA_DIR/acp-policy.json` on the manager. Without this file, the catalog lists Vibe and Kiro.
+Kiro remains unavailable for connection. An empty allow list disables all built-ins. An invalid
 file fails closed. Replace the file atomically. The next launch and credential
 request recheck the policy. Removing a revision does not interrupt an already
 running process.
 
 ```json
 {
-  "allow": ["gemini-0.74.1", "vibe-3.2.9"],
+  "allow": ["vibe-3.2.9"],
   "local": []
 }
 ```
