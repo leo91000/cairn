@@ -354,7 +354,14 @@ fn gate(
             let chat = required(db.conversation(id)?, "Chat not found")?;
             require_agent(db, identity, &chat.agent_id)
         }
-        ("POST", ["chats", id, "side-questions" | "followups" | "review" | "github-links"])
+        (
+            "POST",
+            [
+                "chats",
+                id,
+                "side-questions" | "followups" | "review" | "github-links",
+            ],
+        )
         | ("POST", ["chats", id, "messages"])
         | ("POST", ["chats", id, "messages", _, "resolve"])
         | ("PUT", ["chats", id, "messages", _])
