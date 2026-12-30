@@ -57,6 +57,7 @@ class ScopeTransitionTest {
             Session(true, "csrf", CairnAccount("account", "a@example.test"), listOf(first, second))
         )
     @Volatile private var accountSessionStatus = 200
+    @Volatile private var installationListStatus = 200
     private lateinit var vm: CairnViewModel
     private lateinit var cachedFile: File
     private var mounted by mutableStateOf(false)
@@ -97,6 +98,7 @@ class ScopeTransitionTest {
         val status =
             when (path) {
                 "/api/account/session" -> accountSessionStatus
+                "/api/installations" -> installationListStatus
                 "/api/account/logout" -> 503.also { duringLogout() }
                 else -> 200
             }
@@ -290,6 +292,29 @@ class ScopeTransitionTest {
             runCatching { notice.assertIsDisplayed() }.isSuccess
         }
         compose.onNodeWithText("Où vont travailler vos agents ?").assertIsDisplayed()
+    }
+
+    @Test
+    fun anEmptyInstallationListClearsThePreviousRefreshError() {
+        session.set(session.get().copy(installations = emptyList()))
+        action { vm.refreshInstallations() }
+        assertNull(vm.state.value.installation)
+
+        installationListStatus = 503
+        action {
+            try {
+                vm.refreshInstallations()
+                fail("Fixture refuses the installation list")
+            } catch (error: ApiException) {
+                assertEquals(503, error.status)
+                vm.report(error)
+            }
+        }
+        assertNotNull(vm.state.value.error)
+
+        installationListStatus = 200
+        action { vm.refreshInstallations() }
+        assertNull(vm.state.value.error)
     }
 
     @Test
