@@ -42,6 +42,7 @@ class ComposerStateTest {
     private val server = MockWebServer()
     private val api = "/api/installations/fixture/api"
     private val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
+    private val busyAtChatWrite = CopyOnWriteArrayList<Boolean>()
 
     /** Answers a call before the default one does; null leaves it to the default. */
     @Volatile private var answer: (method: String, path: String) -> MockResponse? = { _, _ -> null }
@@ -69,8 +70,11 @@ class ComposerStateTest {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     val path = request.path!!.substringBefore('?')
                     val method = request.method!!
-                    if (path.startsWith("$api/chats"))
+                    if (path.startsWith("$api/chats")) {
+                        if (method != "GET") busyAtChatWrite += vm.state.value.busy
                         calls += Triple(method, path.removePrefix(api), request.body.readUtf8())
+                    }
+
                     answer(method, path.removePrefix(api))?.let {
                         return it
                     }
@@ -157,9 +161,14 @@ class ComposerStateTest {
         approval: PlanApproval? = null,
     ) {
         persist(vm, context.draftKey, vm.draftScope, if (context.chatId == null) PAGE else null)
+
+        // A fast rejection can finish before send returns. Check busy while the server
+        // still holds each request, and require this attempt to reach the server.
+        busyAtChatWrite.clear()
         send(vm, context, mode, plan, approval)
-        assertTrue(vm.state.value.busy)
         until { !vm.state.value.busy }
+        assertTrue("Expected a chat write", busyAtChatWrite.isNotEmpty())
+        assertTrue("Expected busy during every chat write", busyAtChatWrite.all { it })
     }
 
     private fun composer(text: String = "Bonjour", files: List<DraftAttachment> = emptyList()) =
