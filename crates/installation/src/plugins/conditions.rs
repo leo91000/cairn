@@ -364,6 +364,14 @@ fn condition_grant(db: &Db<'_>, agent: &str, instance: &str, name: &str) -> Resu
 /// The selected account must not silently change between registration and use.
 pub(crate) fn github_grant(db: &Db<'_>, run: &Value) -> Result<String> {
     let agent = text(&run["snapshot"]["agent"], "id");
+    github_grant_for(db, agent, None)
+}
+
+pub(super) fn github_grant_for(
+    db: &Db<'_>,
+    agent: &str,
+    required_account: Option<&str>,
+) -> Result<String> {
     let mut grants = BTreeMap::new();
     for instance in db.plugin_instances()? {
         if instance.enabled
@@ -373,6 +381,11 @@ pub(crate) fn github_grant(db: &Db<'_>, run: &Value) -> Result<String> {
         {
             grants.insert(instance.id, (instance.revision, grant));
         }
+    }
+    if let Some(id) = required_account
+        && (grants.len() != 1 || !grants.contains_key(id))
+    {
+        return Err(source_changed());
     }
     Ok(crate::auth::hex_digest(&serde_json::to_string(&(
         agent, grants,

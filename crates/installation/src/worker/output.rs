@@ -555,8 +555,12 @@ pub(super) async fn record(
             } else {
                 text(&event, "status")
             };
-            if let Err(error) = crate::review::record(s, id, &event, status, secrets).await {
-                tracing::warn!(status = error.status, "Could not retain the turn's review");
+            match crate::review::record(s, id, &event, status, secrets).await {
+                Ok(Some(branch)) => checkpoint.note_branch(branch),
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(status = error.status, "Could not retain the turn's review");
+                }
             }
         }
         return Ok(false);

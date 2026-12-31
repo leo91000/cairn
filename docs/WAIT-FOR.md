@@ -170,14 +170,44 @@ On web and Android, open GitHub in the conversation. Choose an authorized
 project, a pull request or issue, and its number. Open the repository link
 to inspect GitHub directly. The GitHub view in the Feed also looks up
 conversations by repository and number. Both [management tools](MCP.md)
-expose the same operations. A registered `github_pr_checks` or `github_follow`
-condition also links the item when the agent has follow access. Removing
-an inferred link suppresses future inference until it is explicitly added
-again. This choice belongs to the repository. If a project changes origin,
-the same number at the new origin is a different item. Text in messages,
-reviews and tool output never creates links. Model comparison trials have
-no plugin access, so they offer no GitHub projects. A subsequent ordinary
-turn uses its own project and plugin grants.
+expose the same operations.
+
+### How items become linked
+
+- Agents with GitHub instructions and follow access are asked to call
+  `cairn_workspace.link_github_item` when they file or take on an issue and
+  immediately after creating, taking over or pushing to a PR, including
+  through `gh`. The tool accepts `projectId`, `repository` (owner/name),
+  `kind` (pull or issue) and `number` for the current conversation only.
+  It never edits GitHub or starts a watch. Reading, reviewing or mentioning
+  an item alone is no reason to link it.
+- After a successful work turn, Cairn also checks for a matching open PR
+  when the final Git comparison shows edits on a non-base branch.
+  Uncommitted edits count only from a clean checkout with no HEAD movement.
+  Otherwise the tip must record a local commit made during the turn.
+  The GitHub account needs both follow and repository-scoped open PR reads.
+  The manager compares the registered repository, a local branch fingerprint
+  and the exact commit against up to 50 recently updated open PRs.
+  It skips incomplete comparisons, truncated or partially unreadable lists,
+  forks, ambiguous accounts or matches and detached checkouts. It never sends
+  local branch names or commits to GitHub for discovery. This fallback checks
+  up to eight changed projects, two at a time, with three seconds total.
+  It can miss a PR on a busy repository, during an outage, near a deadline,
+  or when the agent switches away from the branch. Use Link to add it.
+- A registered `github_pr_checks` or `github_follow` condition also links
+  the item when the agent has follow access. Removing a link suppresses
+  automatic linking until someone explicitly adds it again. This choice
+  belongs to the repository. If a project changes origin, the same number
+  at the new origin is a different item.
+
+Cairn includes up to 32 authorized references in the GitHub instructions
+on subsequent turns, including resumes. Each gives the kind, repository
+and number. Titles, comments, personal reminders and approvals stay out of
+this context. Check the current state before acting. Model comparison trials
+have no plugin access. A subsequent ordinary turn uses its own project and
+plugin grants. Cairn never scans chat text, reviews or tool output for links.
+
+### Reminders and agent waits
 
 Linking or refreshing requests an asynchronous snapshot. An unknown state
 or unavailable source is never evidence of success. Links show the last

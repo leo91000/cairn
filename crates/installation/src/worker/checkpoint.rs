@@ -2525,6 +2525,9 @@ pub struct Checkpoint {
     took_idle: AtomicBool,
     administrative_pause_ms: AtomicU64,
     pause_observation: SyncMutex<(String, u64)>,
+    // Ephemeral evidence from validated final comparisons. Never persist
+    // checkout fingerprints or re-use them after worker recovery.
+    branches: SyncMutex<Vec<crate::chats::github::Branch>>,
 }
 
 impl Checkpoint {
@@ -2534,6 +2537,7 @@ impl Checkpoint {
             .clone()
             .unwrap_or_default();
         Self {
+            branches: SyncMutex::default(),
             deadline_base: state.deadline(),
             budget_released: AtomicBool::new(false),
             took_idle: AtomicBool::new(false),
@@ -2543,6 +2547,17 @@ impl Checkpoint {
             store,
             id,
         }
+    }
+
+    pub(super) fn note_branch(&self, branch: crate::chats::github::Branch) {
+        let mut branches = self.branches.lock().unwrap();
+        if branches.len() < 8 && !branches.iter().any(|b| b.project == branch.project) {
+            branches.push(branch);
+        }
+    }
+
+    pub(super) fn take_branches(&self) -> Vec<crate::chats::github::Branch> {
+        std::mem::take(&mut *self.branches.lock().unwrap())
     }
 
     pub fn expired(&self) -> bool {
