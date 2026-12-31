@@ -20,6 +20,8 @@ MIB = 1024 * 1024
 MAX_BLOB = MIB // 2
 MAX_STATE = 16 * MIB
 MAX_PATHS = 25000
+OPENED_NOTICE = "Opened during this turn. Compared against the initial checkout commit."
+EXCLUDED_NOTICE = "Unchanged upstream imports excluded."
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
@@ -1915,16 +1917,27 @@ def reset_checkout(initial, checkout, final, warnings):
 
 
 def exclude_imports(view, initial, final, start, conflicts, warnings, contents, deadline):
-    mixed = excluded = unverified = False
+    mixed = excluded = unverified = attributable = False
     remaining = 8 * MIB
     conflicts = conflicts | set(start["conflicts"])
     try:
         log = list(history())
         boundary = turn_boundary(start, log)
+        # A stash or work carried across checkouts can change the turn diff
+        # without touching the final branch. Accept uncommitted edits only
+        # from a clean baseline with no HEAD movements. Otherwise require
+        # a commit recorded at the current tip during this turn.
+        if boundary == 0:
+            attributable = view["head"] == start["head"] and not start["dirty"]
+        else:
+            tip, action = log[0]
+            attributable = tip == view["head"] and action.startswith(
+                (b"commit:", b"commit (", b"cherry-pick:", b"revert:")
+            )
         pending = pending_merge_heads()
         reset_tips = {sha for sha, action in log[:boundary] if action.startswith(RESET)}
         if view["head"] == start["head"] and not pending and (not reset_tips or initial == final):
-            return
+            return attributable
         shared = list(history("--all", 512, selectors=True))
         segment = log[:boundary + 1]
         picks = inherited_picks(start, segment, warnings, deadline)
@@ -1935,7 +1948,7 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
             conflicts.update(branch.overlaps)
             mixed = True
         if not operations and not mixed and branch.checkout == start["head"]:
-            return
+            return attributable
         local, verified = turn_commits(start, log, boundary, shared)
         verified.update(fetched)
         recorded = {}
@@ -1994,9 +2007,10 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
     if unverified:
         view["warnings"].append("Kept changes from incoming commits whose origin could not be verified.")
     if excluded:
-        view["warnings"].append("Unchanged upstream imports excluded.")
+        view["warnings"].append(EXCLUDED_NOTICE)
     if mixed:
         view["warnings"].append("Mixed edits and conflict resolutions may include upstream lines.")
+    return attributable
 
 
 def renamed_entry(renamed, ancestor, edited):
@@ -2168,6 +2182,7 @@ def after(root, key, digest, branch, deadline):
         local["warnings"].append("Rebase in progress. Files may be absent until later commits replay.")
 
     view = result(head)
+    attributable = False
     view["warnings"].extend(local["warnings"])
     local["warnings"].extend(current["warnings"])
     omissions = set(current["warnings"])
@@ -2175,7 +2190,7 @@ def after(root, key, digest, branch, deadline):
         if digest == "opened" or digest.startswith("opened:"):
             base = opened_seed(digest, branch)
             start = dict(head=base, dirty={}, contents={}, skipped=[], conflicts=[])
-            view["warnings"].append("Opened during this turn. Compared against the initial checkout commit.")
+            view["warnings"].append(OPENED_NOTICE)
         else:
             start = load(root, key, digest)
         omissions.update(start.get("warnings", []))
@@ -2188,7 +2203,9 @@ def after(root, key, digest, branch, deadline):
         if possibly_unignored(initial, final, current["untracked"]):
             view["warnings"].append("Ignore rules changed. Some untracked files may predate the turn.")
         contents = start["contents"] | current["contents"]
-        exclude_imports(view, initial, final, start, conflicts, omissions, contents, deadline)
+        attributable = exclude_imports(
+            view, initial, final, start, conflicts, omissions, contents, deadline,
+        )
         # Keep inherited conflicts in the local view. A turn must either
         # change the file or introduce a different set of unmerged stages.
         prior = start["conflicts"]
@@ -2211,6 +2228,18 @@ def after(root, key, digest, branch, deadline):
            set(current["binary"]))
     view["comparisons"] = [local, revision(head, committed, final, branch, deadline, "branch", warnings),
                            revision(head, committed, final, branch, deadline, "commit", warnings)]
+    # Match the checked-out branch locally. Neither its name nor a remote
+    # URL is needed by the manager. A read-only checkout is not evidence.
+    # Unverified imports can leave files in the review even on a checkout
+    # without local edits. Require a clean comparison for automatic linking.
+    verified = set(view["warnings"]).issubset({OPENED_NOTICE, EXCLUDED_NOTICE})
+    if attributable and verified and view["files"] and view.get("base"):
+        with contextlib.suppress(OSError, Unavailable):
+            attached = git("symbolic-ref", "-q", "HEAD", status=(0, 1)).strip()
+            if attached.startswith(b"refs/heads/"):
+                name = attached.removeprefix(b"refs/heads/")
+                if name and name != branch.encode():
+                    view["branchFingerprint"] = hashlib.sha256(name).hexdigest()
     if resolve("HEAD") != head:
         raise Unavailable
     return view

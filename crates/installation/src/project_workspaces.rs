@@ -347,6 +347,10 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
             crate::worker::held::start_job(s, bearer, args).await,
             summary,
         ),
+        "link_github_item" => ToolResult::from_result(
+            crate::chats::github::automatic::link(s, bearer, args).await,
+            summary,
+        ),
         "wait_for" => {
             ToolResult::from_result(crate::waits::schedule(s, bearer, args).await, |result| {
                 if result["deferred"] == true {
@@ -560,6 +564,12 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
     if planning {
         tools.retain(|tool| PLAN_TOOLS.contains(&text(tool, "name")));
         return Ok(json!({ "tools": tools }));
+    }
+    if conditions
+        .iter()
+        .any(|schema| schema["properties"]["type"]["const"] == "github_follow")
+    {
+        tools.push(crate::chats::github::automatic::tool());
     }
     // Package tools never shadow Cairn's own.
     // Listing stays available without a live run; calls authorize on their own.

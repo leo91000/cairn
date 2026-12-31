@@ -1,4 +1,5 @@
 """Run with python3 -I crates/installation/src/review/test_capture.py."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,71 @@ class Capture(unittest.TestCase):
     @staticmethod
     def comparison(view, kind):
         return next(v for v in view["comparisons"] if v["kind"] == kind)
+
+    def test_branch_hint_ignores_stashed_or_carried_edits_on_a_read_only_switch(self):
+        self.git("switch", "-c", "review")
+        self.write("pr.txt", "already on the PR")
+        self.commit("Existing work")
+        self.git("switch", "main")
+        self.write("a.txt", "pre-existing edit")
+        self.before()
+        self.git("stash", "push")
+        self.git("switch", "review")
+        self.assertNotIn("branchFingerprint", self.after())
+
+        self.git("switch", "main")
+        self.key = uuid.uuid4().hex
+        self.before()
+        self.write("b.txt", "edit made on main")
+        self.git("switch", "review")
+        self.assertNotIn("branchFingerprint", self.after())
+
+    def test_branch_hint_accepts_local_edits_on_an_unchanged_clean_branch(self):
+        self.git("switch", "-c", "feature")
+        self.before()
+        self.write("file.txt", "uncommitted edit")
+        self.assertEqual(hashlib.sha256(b"feature").hexdigest(), self.after()["branchFingerprint"])
+
+    def test_branch_hint_after_switch_requires_an_edit_beyond_verified_imports(self):
+        self.git("switch", "-c", "feature")
+        self.write("old.txt", "already on the PR")
+        self.commit("Existing work")
+        self.git("switch", "main")
+        self.before()
+        self.git("switch", "feature")
+        self.assertNotIn("branchFingerprint", self.after())
+        self.write("new.txt", "this turn")
+        self.commit("Additional work")
+        view = self.after()
+        self.assertEqual(["new.txt"], [file["path"] for file in view["files"]])
+        self.assertEqual(hashlib.sha256(b"feature").hexdigest(), view["branchFingerprint"])
+
+    def test_branch_hint_ignores_unverified_imports_on_read_only_checkout(self):
+        self.prepare_single_branch_clone()
+        self.before()
+        self.git("fetch", "origin", "stable")
+        self.git("checkout", "-b", "stable", "FETCH_HEAD")
+        self.git("fetch", "origin", "main")
+        view = self.after()
+        self.assertTrue(view["files"])
+        self.assertNotIn("branchFingerprint", view)
+
+    def test_branch_hint_requires_changes_on_an_attached_non_base_branch(self):
+        self.before()
+        self.write("a.txt", "modified")
+        self.assertNotIn("branchFingerprint", self.after())
+        self.git("switch", "-c", "feature/private-name")
+        self.key = uuid.uuid4().hex
+        self.before()
+        self.assertNotIn("branchFingerprint", self.after())
+        self.write("a.txt", "updated")
+        self.commit("Local edit")
+        view = self.after()
+        self.assertNotIn("private-name", json.dumps(view))
+        self.assertEqual(hashlib.sha256(b"feature/private-name").hexdigest(),
+                         view["branchFingerprint"])
+        self.git("checkout", "--detach")
+        self.assertNotIn("branchFingerprint", self.after())
 
     def test_gitlinks_compare_staged_and_committed_pointers_without_reading_nested_files(self):
         old, new = "1" * 40, "2" * 40

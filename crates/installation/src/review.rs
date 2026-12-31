@@ -260,14 +260,15 @@ pub(crate) async fn record(
     frame: &Value,
     status: &str,
     secrets: &[String],
-) -> Result<()> {
+) -> Result<Option<crate::chats::github::Branch>> {
     let chat = chat.to_owned();
     if frame["status"] == "baseline" {
         let frame = frame.clone();
         return s
             .store
             .transaction(move |db| attempts::remember(db, &chat, &frame))
-            .await;
+            .await
+            .map(|()| None);
     }
     let turn = text(frame, "turnId").to_owned();
     let project = text(frame, "projectId").to_owned();
@@ -276,6 +277,7 @@ pub(crate) async fn record(
         return Err(invalid());
     }
     let status = status.to_owned();
+    let fingerprint = text(&frame["capture"], "branchFingerprint").to_owned();
     let views = comparisons(frame["capture"].clone(), secrets)?;
 
     s.store
@@ -298,6 +300,7 @@ pub(crate) async fn record(
             if !matches_grant(&current, &granted) {
                 return Err(invalid());
             }
+            let mut branch = None;
             for mut view in views {
                 if opened
                     && view.kind == "turn"
@@ -308,9 +311,23 @@ pub(crate) async fn record(
                     view.warnings
                         .push("The initial checkout could not be verified.".into());
                 }
+                if status == "completed"
+                    && view.kind == "turn"
+                    && !view.files.is_empty()
+                    && fingerprint.len() == 64
+                    && fingerprint.bytes().all(|b| b.is_ascii_hexdigit())
+                    && let Some(head) = &view.head
+                {
+                    branch = Some(crate::chats::github::Branch {
+                        project: project.clone(),
+                        head: head.clone(),
+                        fingerprint: fingerprint.clone(),
+                    });
+                }
                 save(db, &chat, &turn, &current, &status, view)?;
             }
-            prune(db, &chat)
+            prune(db, &chat)?;
+            Ok(branch)
         })
         .await
 }

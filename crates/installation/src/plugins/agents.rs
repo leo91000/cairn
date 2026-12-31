@@ -81,7 +81,8 @@ pub async fn instructions(s: &Service, run: &Value) -> Result<String> {
         snapshot.recheck(s).await?;
         let expected = snapshot.clone();
         let agent_id = agent_id.to_owned();
-        let still_granted = s
+        let github = (package.manifest.id == "github").then(|| run.clone());
+        let (still_granted, links) = s
             .store
             .read(move |db| {
                 expected.authorize(db)?;
@@ -91,10 +92,14 @@ pub async fn instructions(s: &Service, run: &Value) -> Result<String> {
                         .plugin_contribution(&agent_id, &current.id, Kind::Instructions, "")?
                         .is_some()
                     {
-                        return Ok(true);
+                        let links = github
+                            .as_ref()
+                            .and_then(|run| crate::chats::github::automatic::context(db, run).ok())
+                            .unwrap_or_default();
+                        return Ok((true, links));
                     }
                 }
-                Ok(false)
+                Ok((false, String::new()))
             })
             .await?;
         if !still_granted {
@@ -104,6 +109,9 @@ pub async fn instructions(s: &Service, run: &Value) -> Result<String> {
         let instructions = package.manifest.instructions.trim();
         if !instructions.is_empty() {
             paragraphs.push(instructions.to_owned());
+        }
+        if !links.is_empty() {
+            paragraphs.push(links);
         }
     }
     Ok(paragraphs.join("\n"))
@@ -388,12 +396,73 @@ pub async fn call_tool(
         }
         return Ok(None);
     };
-    let tool = package.manifest.tool(name).expect("found above");
+    let snapshot =
+        super::grant_authorization::Snapshot::capture(s, &agent_id, Some(bearer), &package).await?;
+    invoke_tool(s, &package, instances, snapshot, agent, name, input)
+        .await
+        .map(Some)
+}
+
+/// Use the ordinary scoped read tool. Discovery never borrows a different
+/// account for the repository read than the one available for follow-up.
+pub(crate) async fn open_pulls(
+    s: &Service,
+    run: &Value,
+    project: &str,
+    origin: &str,
+    repository: &str,
+) -> Result<(Value, super::grant_authorization::Snapshot)> {
+    let name = "github_open_pull_requests";
+    let (agent_id, agent) = agent(run);
+    let (package, instances) = granted(s, &agent_id, Some("github"), Some((Kind::Tool, name)))
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::forbidden("GitHub pull request reads unavailable."))?;
+    let [instance] = instances.as_slice() else {
+        return Err(Error::forbidden("Choose one GitHub account for discovery."));
+    };
+    let id = instance.id.clone();
+    let mut snapshot = super::grant_authorization::Snapshot::for_run(s, run, &package).await?;
+    snapshot.github_origin = Some((project.into(), crate::auth::hex_digest(origin)));
+    let expected = snapshot.clone();
+    s.store
+        .read(move |db| {
+            expected.authorize(db)?;
+            super::conditions::github_grant_for(db, &agent_id, Some(&id))?;
+            Ok(())
+        })
+        .await?;
+    let input = json!({ "repository": repository, "limit": 50 });
+    let output = invoke_tool(
+        s,
+        &package,
+        instances,
+        snapshot.clone(),
+        agent,
+        name,
+        &input,
+    )
+    .await?;
+    Ok((output, snapshot))
+}
+
+async fn invoke_tool(
+    s: &Service,
+    package: &Package,
+    instances: Vec<Connection>,
+    snapshot: super::grant_authorization::Snapshot,
+    agent: Value,
+    name: &str,
+    input: &Value,
+) -> Result<Value> {
+    let tool = package
+        .manifest
+        .tool(name)
+        .ok_or_else(|| Error::bad("Tool unavailable."))?;
     if !jsonschema::is_valid(&tool.input_schema, input) {
         return Err(Error::bad(format!("Invalid input for {name}.")));
     }
-    let snapshot =
-        super::grant_authorization::Snapshot::capture(s, &agent_id, Some(bearer), &package).await?;
     let scope = super::grant_authorization::contribution_scope(
         s,
         snapshot,
@@ -409,7 +478,5 @@ pub async fn call_tool(
         "agent": agent,
         "instances": scope.instances(),
     });
-    scope::invoke(s, &package, "tool", payload, &scope)
-        .await
-        .map(Some)
+    scope::invoke(s, package, "tool", payload, &scope).await
 }
