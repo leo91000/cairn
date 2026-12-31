@@ -183,6 +183,8 @@ expose the same operations.
   an item alone is no reason to link it.
 - After a successful work turn, Cairn also checks for a matching open PR
   when the final Git comparison shows edits on a non-base branch.
+  Uncommitted edits count only from a clean checkout with no HEAD movement.
+  Otherwise the tip must record a local commit made during the turn.
   The GitHub account needs both follow and repository-scoped open PR reads.
   The manager compares the registered repository, a local branch fingerprint
   and the exact commit against up to 50 recently updated open PRs.

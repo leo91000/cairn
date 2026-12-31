@@ -76,6 +76,30 @@ class Capture(unittest.TestCase):
     def comparison(view, kind):
         return next(v for v in view["comparisons"] if v["kind"] == kind)
 
+    def test_branch_hint_ignores_stashed_or_carried_edits_on_a_read_only_switch(self):
+        self.git("switch", "-c", "review")
+        self.write("pr.txt", "already on the PR")
+        self.commit("Existing work")
+        self.git("switch", "main")
+        self.write("a.txt", "pre-existing edit")
+        self.before()
+        self.git("stash", "push")
+        self.git("switch", "review")
+        self.assertNotIn("branchFingerprint", self.after())
+
+        self.git("switch", "main")
+        self.key = uuid.uuid4().hex
+        self.before()
+        self.write("b.txt", "edit made on main")
+        self.git("switch", "review")
+        self.assertNotIn("branchFingerprint", self.after())
+
+    def test_branch_hint_accepts_local_edits_on_an_unchanged_clean_branch(self):
+        self.git("switch", "-c", "feature")
+        self.before()
+        self.write("file.txt", "uncommitted edit")
+        self.assertEqual(hashlib.sha256(b"feature").hexdigest(), self.after()["branchFingerprint"])
+
     def test_branch_hint_after_switch_requires_an_edit_beyond_verified_imports(self):
         self.git("switch", "-c", "feature")
         self.write("old.txt", "already on the PR")
