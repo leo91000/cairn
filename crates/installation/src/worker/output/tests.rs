@@ -604,6 +604,73 @@ async fn admission_refusal_during_retirement_releases_only_the_current_wait_laun
     }
 }
 
+async fn review_project(f: &Fixture) -> Result<String> {
+    let id = f.id.clone();
+    f.service
+        .store
+        .transaction(move |db| {
+            let project = db.save_project(
+                &serde_json::from_value(json!({
+                    "id": crate::config::id(),
+                    "name": "Fixture",
+                    "path": "/checkout",
+                    "origin": "",
+                    "createdAt": 1,
+                    "revision": crate::config::id(),
+                }))?,
+                None,
+            )?;
+            db.update_run_boundary_fixture(
+                &id,
+                &json!({
+                    "snapshot": { "availableProjects": [project] },
+                    "workspaces": [{ "projectId": project.id }],
+                }),
+            )?;
+            Ok(project.id.to_string())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn branch_discovery_only_receives_verified_final_review_frames() -> Result<()> {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    let project = review_project(&f).await?;
+    let mut frame = json!({
+        "@review": true,
+        "status": "partial",
+        "projectId": project,
+        "turnId": "progress-turn",
+        "capture": {
+            "branchFingerprint": "c".repeat(64),
+            "head": "a".repeat(40),
+            "base": "b".repeat(40),
+            "warnings": [],
+            "files": [{
+                "path": "example.txt", "kind": "modified",
+                "added": 1, "removed": 0, "binary": false, "truncated": false,
+                "fingerprint": "f".repeat(64), "lines": [],
+            }],
+        },
+    });
+    f.event(frame.clone()).await;
+    frame["status"] = "completed".into();
+    frame["turnId"] = "earlier-turn".into();
+    f.event(frame.clone()).await;
+    assert!(f.checkpoint.take_branches().is_empty());
+
+    frame["turnId"] = "progress-turn".into();
+    f.event(frame).await;
+    let branches = f.checkpoint.take_branches();
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].project, project);
+    assert_eq!(branches[0].head, "a".repeat(40));
+    assert_eq!(branches[0].fingerprint, "c".repeat(64));
+    assert!(f.checkpoint.take_branches().is_empty());
+    Ok(())
+}
+
 #[tokio::test]
 async fn only_a_proven_unsent_attempt_can_reopen_review_capture_on_retry() -> Result<()> {
     use crate::runner::{ControllerResult, TerminalReason};
@@ -618,33 +685,7 @@ async fn only_a_proven_unsent_attempt_can_reopen_review_capture_on_retry() -> Re
     ] {
         let mut f = Fixture::new().await;
         f.bind_progress().await;
-        let id = f.id.clone();
-        let project = f
-            .service
-            .store
-            .transaction(move |db| {
-                let project = db.save_project(
-                    &serde_json::from_value(json!({
-                        "id": crate::config::id(),
-                        "name": "Fixture",
-                        "path": "/checkout",
-                        "origin": "",
-                        "createdAt": 1,
-                        "revision": crate::config::id(),
-                    }))?,
-                    None,
-                )?;
-                db.update_run_boundary_fixture(
-                    &id,
-                    &json!({
-                        "snapshot": { "availableProjects": [project] },
-                        "workspaces": [{ "projectId": project.id }],
-                    }),
-                )?;
-                Ok(project.id.to_string())
-            })
-            .await?;
-
+        let project = review_project(&f).await?;
         let mut plan = json!({
             "execution": { "messageId": "progress-turn" },
             "reviewProjects": [{ "projectId": project }],

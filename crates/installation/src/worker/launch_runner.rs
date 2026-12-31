@@ -2634,6 +2634,30 @@ impl Execution<'_> {
             // the worker after the previous execution is fenced, not replayed here.
             return Err(Error::conflict(cause.message.clone()));
         }
+        if status == RunStatus::Succeeded
+            && !self.stopping()
+            && self
+                .checkpoint
+                .deadline()
+                .is_none_or(|deadline| deadline > crate::config::now() + 10_000)
+        {
+            let discovery = crate::chats::github::discover(
+                s,
+                &self.id,
+                text(&self.run["chatExecution"], "messageId"),
+                self.checkpoint.take_branches(),
+            );
+            tokio::select! {
+                () = self.cancel.cancelled() => {}
+                () = s.shutdown.cancelled() => {}
+                _ = tokio::time::timeout(Duration::from_secs(3), discovery) => {}
+            }
+        }
+        let status = if self.cancel.is_cancelled() {
+            RunStatus::Cancelled
+        } else {
+            status
+        };
         let error = self.failure_message(status, exit, saved, report_expiration);
         let summary = if status != RunStatus::Succeeded {
             self.redact_summary(&error)

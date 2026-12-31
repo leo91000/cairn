@@ -20,6 +20,8 @@ MIB = 1024 * 1024
 MAX_BLOB = MIB // 2
 MAX_STATE = 16 * MIB
 MAX_PATHS = 25000
+OPENED_NOTICE = "Opened during this turn. Compared against the initial checkout commit."
+EXCLUDED_NOTICE = "Unchanged upstream imports excluded."
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
@@ -1994,7 +1996,7 @@ def exclude_imports(view, initial, final, start, conflicts, warnings, contents, 
     if unverified:
         view["warnings"].append("Kept changes from incoming commits whose origin could not be verified.")
     if excluded:
-        view["warnings"].append("Unchanged upstream imports excluded.")
+        view["warnings"].append(EXCLUDED_NOTICE)
     if mixed:
         view["warnings"].append("Mixed edits and conflict resolutions may include upstream lines.")
 
@@ -2175,7 +2177,7 @@ def after(root, key, digest, branch, deadline):
         if digest == "opened" or digest.startswith("opened:"):
             base = opened_seed(digest, branch)
             start = dict(head=base, dirty={}, contents={}, skipped=[], conflicts=[])
-            view["warnings"].append("Opened during this turn. Compared against the initial checkout commit.")
+            view["warnings"].append(OPENED_NOTICE)
         else:
             start = load(root, key, digest)
         omissions.update(start.get("warnings", []))
@@ -2211,6 +2213,18 @@ def after(root, key, digest, branch, deadline):
            set(current["binary"]))
     view["comparisons"] = [local, revision(head, committed, final, branch, deadline, "branch", warnings),
                            revision(head, committed, final, branch, deadline, "commit", warnings)]
+    # Match the checked-out branch locally. Neither its name nor a remote
+    # URL is needed by the manager. A read-only checkout is not evidence.
+    # Unverified imports can leave files in the review even on a checkout
+    # without local edits. Require a clean comparison for automatic linking.
+    verified = set(view["warnings"]).issubset({OPENED_NOTICE, EXCLUDED_NOTICE})
+    if view["files"] and view.get("base") and verified:
+        with contextlib.suppress(OSError, Unavailable):
+            attached = git("symbolic-ref", "-q", "HEAD", status=(0, 1)).strip()
+            if attached.startswith(b"refs/heads/"):
+                name = attached.removeprefix(b"refs/heads/")
+                if name and name != branch.encode():
+                    view["branchFingerprint"] = hashlib.sha256(name).hexdigest()
     if resolve("HEAD") != head:
         raise Unavailable
     return view

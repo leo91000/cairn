@@ -1,5 +1,7 @@
 //! Shared conversation links and private, account-scoped GitHub reminders.
 //! Only the ordinary durable wakeup can continue a conversation.
+pub(crate) mod automatic;
+
 use super::*;
 use crate::{
     conversation_writers::{self, EntryWriter},
@@ -7,6 +9,7 @@ use crate::{
     plugins::conditions::{self, ObservationSource},
     waits,
 };
+pub use automatic::{Branch, discover};
 use cairn_contracts::{
     ChatWakeup, GithubLink, GithubLinks, GithubProject, ListGithubLinksInput,
     UpdateGithubLinksInput, WaitCondition, WaitMemberProgress,
@@ -254,8 +257,17 @@ fn create(
     let repository = repository(db, run, &condition(project, kind, number))?;
     let key = key(chat, project, kind, number, &repository);
     let hidden = format!("{HIDDEN}{key}");
-    if inferred && db.kv(&hidden)?.is_some() {
-        return Ok(());
+    // Dismissals follow the repository even when a different authorized
+    // checkout of the same repository supplies the next inference.
+    if inferred {
+        let suffix = format!(":{kind}:{number}:{}", repository.to_ascii_lowercase());
+        if db
+            .keys(&format!("{HIDDEN}{LINKS}{chat}:"))?
+            .iter()
+            .any(|(stored, _)| stored.ends_with(&suffix))
+        {
+            return Ok(());
+        }
     }
     if let Some(link) = db.kv_as::<Link>(&key)? {
         return link.authorize(db, run);
@@ -308,7 +320,7 @@ fn new_link(
     })
 }
 
-/// Infer only from an explicit project-bound wait. A pasted URL in an untrusted
+/// Infer from an explicit project-bound wait. A pasted URL in an untrusted
 /// comment or tool result must never schedule network access.
 pub(crate) fn infer(db: &Db<'_>, run: &Value, member: &WaitCondition) -> Result<()> {
     let WaitCondition::Plugin {

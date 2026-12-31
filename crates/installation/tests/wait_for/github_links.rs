@@ -3994,3 +3994,183 @@ async fn rejected_registrations_compare_pending_checks_against_a_held_follow_sna
     assert_eq!(result["state"], "unavailable");
     assert!(result["pluginResult"].is_null());
 }
+
+#[tokio::test]
+async fn agent_links_work_in_its_own_chat_and_sees_only_current_references() {
+    use cairn_installation::{plugins::agents, project_workspaces::rpc};
+
+    let f = Fixture::new().await;
+    let tools = rpc(&f.s, &f.token, "tools/list", &json!({})).await.unwrap();
+    assert!(
+        tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "link_github_item")
+    );
+    let call = |kind: &'static str, repository: &'static str| {
+        json!({
+            "name": "link_github_item",
+            "arguments": { "projectId": f.project, "repository": repository, "kind": kind, "number": 7 },
+        })
+    };
+    let query = format!("chatId={}", f.chat);
+    let pull = call("pull", "Fixture/Repo");
+    for invalid in [
+        call("pull", "another/repo"),
+        call("unknown", "fixture/repo"),
+        {
+            let mut other = pull.clone();
+            other["arguments"]["chatId"] = json!(id());
+            other
+        },
+    ] {
+        let denied = rpc(&f.s, &f.token, "tools/call", &invalid).await.unwrap();
+        assert_eq!(denied["isError"], true, "{denied}");
+    }
+    assert_eq!(list(&f.s, "owner", &query).await["links"], json!([]));
+    for _ in 0..2 {
+        let result = rpc(&f.s, &f.token, "tools/call", &pull).await.unwrap();
+        assert_eq!(result["structuredContent"]["linked"], true, "{result}");
+    }
+    assert_eq!(
+        list(&f.s, "owner", &query).await["links"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let run = f.s.store.run(&f.chat).await.unwrap();
+    let context = agents::instructions(&f.s, &run).await.unwrap();
+    assert!(
+        context.contains("link_github_item") && context.contains("pull fixture/repo#7"),
+        "{context}"
+    );
+    change(&f, "owner", item(&f, "unlink")).await;
+    let removed = rpc(&f.s, &f.token, "tools/call", &pull).await.unwrap();
+    assert_eq!(
+        removed["structuredContent"],
+        json!({"linked":false,"previouslyRemoved":true})
+    );
+    let mut alias = pull.clone();
+    alias["arguments"]["projectId"] = add_project(&f, "git@github.com:fixture/repo.git")
+        .await
+        .into();
+    let removed = rpc(&f.s, &f.token, "tools/call", &alias).await.unwrap();
+    assert_eq!(
+        removed["structuredContent"]["previouslyRemoved"], true,
+        "{removed}"
+    );
+    assert_eq!(list(&f.s, "owner", &query).await["links"], json!([]));
+    let issue = call("issue", "fixture/repo");
+    let result = rpc(&f.s, &f.token, "tools/call", &issue).await.unwrap();
+    assert_eq!(result["structuredContent"]["linked"], true);
+    let context = agents::instructions(&f.s, &run).await.unwrap();
+    assert!(context.contains("issue fixture/repo#7") && !context.contains("pull fixture/repo#7"));
+    assert!(f.calls().is_empty());
+
+    let mut project = f.s.get_project(&f.project).await.unwrap();
+    project.origin = "https://github.com/another/repository.git".into();
+    f.s.store
+        .transaction(move |db| db.save_project(&project, Some(&project.revision)))
+        .await
+        .unwrap();
+    let current = f.s.store.run(&f.chat).await.unwrap();
+    let context = agents::instructions(&f.s, &current).await.unwrap();
+    assert!(!context.contains("fixture/repo#7"));
+    connections::remove(&f.s, "github", &f.instance)
+        .await
+        .unwrap();
+    let context = agents::instructions(&f.s, &current).await.unwrap();
+    assert!(!context.contains("link_github_item"));
+    let denied = rpc(&f.s, &f.token, "tools/call", &alias).await.unwrap();
+    assert_eq!(denied["isError"], true, "{denied}");
+}
+
+#[tokio::test]
+async fn branch_discovery_uses_the_authorized_repository_without_sending_local_names() {
+    use cairn_installation::chats::github::{Branch, discover};
+
+    let f = Fixture::new().await;
+    let query = format!("chatId={}", f.chat);
+    let run = f.s.store.run(&f.chat).await.unwrap();
+    let turn = text(&run["chatExecution"], "messageId");
+    let branch = || {
+        vec![Branch {
+            project: f.project.clone(),
+            fingerprint: cairn_installation::auth::hex_digest("topic/test"),
+            head: SHA.into(),
+        }]
+    };
+    let pull = |number, repository| {
+        json!({
+            "number":number,"headRefName":"topic/test","headRefOid":SHA,
+            "headRepository":{"nameWithOwner":repository},
+            "baseRefName":"main","state":"OPEN","title":"A title from GitHub",
+        })
+    };
+    f.github.state(&json!({
+        "openPulls":{"fixture/repo:*":[[pull(6,"fork/repo"),pull(7,"fixture/repo")]]}
+    }));
+
+    discover(&f.s, &f.chat, "stale", branch()).await;
+    assert!(f.calls().is_empty());
+    discover(&f.s, &f.chat, turn, branch()).await;
+    let calls = f.calls();
+    assert_eq!(calls.len(), 1);
+    let variables = &calls[0]["body"]["variables"];
+    assert_eq!(variables["name"], "repo");
+    assert!(variables.get("head").is_none());
+    assert_eq!(list(&f.s, "owner", &query).await["links"][0]["number"], 7);
+    change(&f, "owner", item(&f, "unlink")).await;
+    discover(&f.s, &f.chat, turn, branch()).await;
+    assert_eq!(list(&f.s, "owner", &query).await["links"], json!([]));
+}
+
+#[tokio::test]
+async fn branch_discovery_skips_split_read_and_follow_accounts() {
+    use cairn_installation::chats::github::{Branch, discover};
+
+    let f = Fixture::new().await;
+    common::relay_fixture::claimed(&f.s).await.unwrap();
+    let other = github::instance(&f.s, "Another", "fixture-other", &[]).await;
+    let path = format!("/api/agents/{MAIN_AGENT_ID}/plugin-grants");
+    let current = common::owner_api_route(&f.s, "GET", &path, json!({"agentId":MAIN_AGENT_ID}))
+        .await
+        .unwrap();
+    common::owner_api_route(
+        &f.s,
+        "PUT",
+        &path,
+        json!({
+            "agentId": MAIN_AGENT_ID,
+            "revision": current["revision"],
+            "grants": [
+                {"instanceId":f.instance,"access":{"type":"full"}},
+                {"instanceId":other,"access":{"type":"selected","contributions":[
+                    {"kind":"condition","name":"follow","resources":[]}
+                ]}}
+            ],
+            "runCredentialInstances": current["runCredentialInstances"],
+        }),
+    )
+    .await
+    .unwrap();
+    f.github.clear_calls();
+    let run = f.s.store.run(&f.chat).await.unwrap();
+    let turn = text(&run["chatExecution"], "messageId");
+    let branch = || {
+        vec![Branch {
+            project: f.project.clone(),
+            fingerprint: cairn_installation::auth::hex_digest("topic/test"),
+            head: SHA.into(),
+        }]
+    };
+    discover(&f.s, &f.chat, turn, branch()).await;
+    assert!(f.calls().is_empty());
+
+    connections::remove(&f.s, "github", &other).await.unwrap();
+    f.github.clear_calls();
+    discover(&f.s, &f.chat, turn, branch()).await;
+    assert_eq!(f.calls().len(), 1);
+}
