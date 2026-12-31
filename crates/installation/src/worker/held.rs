@@ -32,7 +32,7 @@ pub(super) const OBSERVATION_STOPPED: &str = "environment_observation_stopped";
 pub(super) const OBSERVATION_HANDED_OFF: &str = "environment_observation_handed_off";
 const ENVIRONMENT_UNAVAILABLE: &str = "environment_observation_unavailable";
 const OBSERVATION_TRANSPORT_INTERRUPTED: &str = "environment_observation_transport_interrupted";
-const OBSERVATION_RETRY_GRACE: Duration = Duration::from_secs(30);
+pub(super) const OBSERVATION_RETRY_GRACE: Duration = Duration::from_secs(30);
 const ENVIRONMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) fn observation_ended(error: &Error) -> bool {
@@ -671,7 +671,7 @@ async fn observe_with_retry(
 
     // Each read owns its recovery window. A previous job's outage does not
     // constrain the remaining jobs after that particular read recovers.
-    let until = Instant::now() + OBSERVATION_RETRY_GRACE;
+    let until = Instant::now() + s.worker.observation_retry_grace();
     while result.as_ref().is_err_and(observation_transport_failed) {
         retry.check_running(s)?;
         let deadline = observation_retry_deadline(until, retry.expires_at);

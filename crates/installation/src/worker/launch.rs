@@ -49,6 +49,7 @@ use tracing::Instrument;
 const STOPPED: i32 = 143;
 const SUMMARY_LIMIT: usize = 100_000;
 const DOCKER_UNANSWERED: &str = "Docker in this environment could not report its containers, so Cairn closed the environment and its containers.";
+const NODE_UNANSWERED: &str = "Cairn lost contact with this environment after the turn had finished, so it is closing the environment and any containers left in it.";
 
 #[cfg(test)]
 #[path = "launch_stream_tests.rs"]
@@ -1670,14 +1671,20 @@ impl Execution<'_> {
 
     /// Select retirement, or leave the environment available for its continuation.
     async fn close_idle_environment(&self) -> Result<Option<HeldTurn>> {
-        self.close_environment_without_work(None).await
+        self.close_environment_without_work(None, None).await
     }
 
     /// As `close_idle_environment`, recording `reason` in activity with the
     /// closure itself.
+    ///
+    /// `lost` is the last failure to reach the environment, when nothing can
+    /// confirm that it has no work. It is returned while a wait or a job without
+    /// a recorded outcome is unfinished. Closing only settles the finished turn:
+    /// the outer fence must still prove the stop before releasing the attempt.
     async fn close_environment_without_work(
         &self,
         reason: Option<&'static str>,
+        lost: Option<Error>,
     ) -> Result<Option<HeldTurn>> {
         let id = self.id.clone();
         self.checkpoint
@@ -1687,6 +1694,12 @@ impl Execution<'_> {
                     .ok_or_else(|| Error::not_found("Run not found"))?;
                 if run.status == RunStatus::Queued || saved.turn_pending == Some(true) {
                     return Ok(None);
+                }
+                if let Some(error) = lost
+                    && (!super::held::completed_chat(db, &run)?
+                        || super::jobs::has_pending_job(db, &id, None)?)
+                {
+                    return Err(error);
                 }
                 let record = db
                     .run(&id)?
@@ -1774,7 +1787,9 @@ impl Execution<'_> {
         let mut activity_refused_since: Option<std::time::Instant> = None;
         // Until the environment answers again.
         let mut activity_refusal_logged = false;
-        let mut docker_unanswered = false;
+        let mut activity_unanswered = false;
+        // Work in the last answer that no recorded job accounts for.
+        let mut unrecorded_work = false;
         let result = async {
             if let Some(account) = self.account.take() {
                 s.accounts.release(s, &account).await?;
@@ -2011,6 +2026,8 @@ impl Execution<'_> {
                         ..
                     }) => {
                         activity_refusal_logged = false;
+                        unrecorded_work =
+                            (jobs && !pending) || disk.as_ref().is_some_and(|disk| disk.pending);
                         if let Some(disk) = disk {
                             let pending = disk.pending;
                             super::held::record_disk_activity(
@@ -2043,6 +2060,7 @@ impl Execution<'_> {
                         // The environment refuses only while no job runs, when it
                         // cannot list its containers. A slow Docker daemon must not
                         // end a finished turn as failed.
+                        unrecorded_work = false;
                         if resting.is_none() && !activity_refusal_logged {
                             activity_refusal_logged = true;
                             tracing::warn!(
@@ -2069,7 +2087,7 @@ impl Execution<'_> {
                         // Without an answer there is no useful work to keep: close
                         // as if the environment had reported none.
                         let closed = self
-                            .close_environment_without_work(Some(DOCKER_UNANSWERED))
+                            .close_environment_without_work(Some(DOCKER_UNANSWERED), None)
                             .await?;
                         if let Some(retirement) = closed {
                             // An expired hold settles as a deadline, not as Docker.
@@ -2079,7 +2097,7 @@ impl Execution<'_> {
                                     attempt = held.attempt,
                                     "Closing a held environment that could not report its activity"
                                 );
-                                docker_unanswered = true;
+                                activity_unanswered = true;
                             }
                             return Ok(retirement);
                         }
@@ -2108,6 +2126,31 @@ impl Execution<'_> {
                                 .held_observation_handed_off(&expected_execution, &error)
                                 .await?
                         {
+                            continue;
+                        }
+                        // The turn already finished. Losing its node says nothing
+                        // about it, unless other work was left there.
+                        if super::held::observation_transport_failed(&error)
+                            && resting.is_none()
+                            && !unrecorded_work
+                        {
+                            let message = error.message.clone();
+                            let closed = self
+                                .close_environment_without_work(Some(NODE_UNANSWERED), Some(error))
+                                .await?;
+                            if let Some(retirement) = closed {
+                                if matches!(retirement, HeldTurn::Close) {
+                                    tracing::warn!(
+                                        run_id = self.id,
+                                        attempt = held.attempt,
+                                        message,
+                                        "Closing a held environment whose node stopped answering"
+                                    );
+                                    activity_unanswered = true;
+                                }
+                                return Ok(retirement);
+                            }
+                            s.worker.notify();
                             continue;
                         }
                         return Err(error);
@@ -2186,8 +2229,8 @@ impl Execution<'_> {
             tokio::join!(
                 super::jobs::harvest_retiring_native_jobs(s, self.run, &held.attempt),
                 async {
-                    // Refused activity replies carry no disk recovery results.
-                    if reached_deadline || docker_unanswered {
+                    // Without an activity answer, no disk recovery result arrived.
+                    if reached_deadline || activity_unanswered {
                         super::held::harvest_native_disk_activity(s, self.run, &held.attempt).await;
                     }
                 },

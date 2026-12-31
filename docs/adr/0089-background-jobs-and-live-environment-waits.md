@@ -85,6 +85,17 @@ meanwhile settles the run as cancelled. A completed turn keeps its outcome and
 a wait continues without the environment. An idle environment of
 [ADR-0105](0105-idle-native-environments.md) closes at the first failed check.
 
+When neither the node nor the environment answers for the 30 seconds that Cairn
+repeats a check, the owner ends the hold without knowing what still runs. A
+finished turn keeps its outcome, and activity records the loss, only while the
+conversation has no wait other than the next turn of a goal, no job with an
+unsettled outcome or disk recovery, and no other work in the last answer.
+Otherwise the interruption is reported as above and no job is replayed. In both
+cases recovery must still prove that the old environment stopped, or that its
+lease expired, before a new turn can start. A controller fault or a failed
+workspace flush found then replaces the kept outcome. An idle environment closes
+without an entry in activity.
+
 Native continuation refreshes existing transient bind inodes through controller-
 owned handles. Managed provider credentials are removed inside the retained environment after
 the provider tree is reaped and before its completion is acknowledged. A changed

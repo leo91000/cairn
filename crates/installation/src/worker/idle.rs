@@ -508,6 +508,20 @@ impl Worker {
             .unwrap_or(ACTIVITY_REFUSAL_GRACE)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_observation_retry_grace(&self, grace: Duration) {
+        let _ = self.observation_retry_grace.set(grace);
+    }
+
+    /// How long a read of a held environment is repeated while its node cannot
+    /// be reached.
+    pub(super) fn observation_retry_grace(&self) -> Duration {
+        self.observation_retry_grace
+            .get()
+            .copied()
+            .unwrap_or(super::held::OBSERVATION_RETRY_GRACE)
+    }
+
     /// Environments close with their turn until the manager enables this.
     pub(super) fn idle_window(&self) -> Duration {
         self.idle_window.get().copied().unwrap_or_default()
