@@ -8,11 +8,15 @@ import {
   vi,
 } from 'vitest'
 import {
+  comparisonAttempt,
+  comparisonSummary,
   groupReviewFiles,
   reviewFileDetails,
   reviewProjects,
   reviewSession,
   reviewTitles,
+  reviewTurns,
+  reviewTurnTitle,
 } from '../src/code-review'
 
 const revision: Revision = {
@@ -67,6 +71,61 @@ describe('conversation code review', () => {
     const second = { ...revision, projectId: 'services' }
     expect([...reviewProjects([revision, second, revision]).values()]).toEqual(['Website · frontend', 'Website · services'])
     expect([...reviewProjects([revision, revision]).values()]).toEqual(['Website'])
+  })
+
+  it('lists one entry per turn, retaining a comparison at the history boundary', () => {
+    const local = { ...revision, kind: 'local', revision: 'two' } as const
+    const older = { ...local, turnId: 'earlier', revision: 'three' }
+    expect(reviewTurns([local, revision, older])).toEqual([revision, older])
+    expect(comparisonSummary({ ...revision, count: 0, head: null })).toBe('Unavailable')
+    expect(comparisonSummary({ ...revision, count: 0 })).toBe('No changes detected')
+    expect(comparisonSummary({ ...revision, count: 1 })).toBe('1 file')
+  })
+
+  it('distinguishes pending, interrupted and repeated captures', () => {
+    const pending = {
+      ...revision,
+      base: null,
+      head: null,
+      count: 0,
+      status: 'partial',
+    }
+    expect(comparisonSummary(pending)).toBe('Capture in progress')
+    expect(comparisonSummary({ ...pending, status: 'interrupted' })).toBe('Unavailable')
+    const retry = { ...revision, revision: 'retry' }
+    const choices = [retry, { ...revision, kind: 'local' } as const, revision]
+    expect(comparisonAttempt(retry, choices)).toBe(' · Attempt 2')
+    expect(comparisonAttempt(revision, choices)).toBe(' · Attempt 1')
+  })
+
+  it('replaces the pending comparison when its first sample arrives', async () => {
+    const pending = {
+      ...revision,
+      revision: 'pending',
+      base: null,
+      head: null,
+      count: 0,
+      status: 'partial',
+    }
+    const request = vi.fn()
+      .mockResolvedValueOnce({ revisions: [pending] })
+      .mockResolvedValueOnce({ ...review, revision: pending, files: [] })
+      .mockResolvedValueOnce({ revisions: [revision] })
+      .mockResolvedValueOnce(review)
+      .mockResolvedValueOnce({ lines: [] })
+    const session = reviewSession(request)
+    await session.refresh()
+    expect(session.provisional.value).toBe(true)
+    await session.refresh()
+    expect(session.provisional.value).toBe(false)
+    expect(session.file.value).toEqual(first)
+  })
+
+  it('flags omitted files but keeps informational notices separate', () => {
+    const warnings = ['Some sparse, unreadable or oversized paths were omitted.']
+    expect(comparisonSummary({ ...revision, count: 0, warnings })).toBe('Check warnings')
+    expect(comparisonSummary({ ...revision, warnings })).toBe('2 files · Check warnings')
+    expect(comparisonSummary({ ...revision, warnings: ['Unchanged upstream imports excluded.'] })).toBe('2 files')
   })
 
   afterEach(() => {
@@ -358,6 +417,18 @@ describe('conversation code review', () => {
     expect(session.provisional.value).toBe(false)
     expect(await add()).toBe(true)
     expect(request.mock.lastCall![0]).toMatchObject({ action: 'draft', revision: 'one' })
+  })
+
+  it('distinguishes turns without loaded prompts and opens their latest attempt even if empty', async () => {
+    expect(reviewTurnTitle('12345678-9', new Map())).toBe('Turn 12345678')
+    expect(reviewTurnTitle('abcdefgh-i', new Map())).toBe('Turn abcdefgh')
+    const retry = { ...revision, revision: 'retry', count: 0 }
+    const request = vi.fn()
+      .mockResolvedValueOnce({ revisions: [retry, revision] })
+      .mockResolvedValueOnce({ ...review, revision: retry, files: [] })
+    const session = reviewSession(request)
+    await session.refresh()
+    expect(request.mock.lastCall![0]).toEqual({ action: 'open', revision: 'retry' })
   })
 
   it('chooses a changed project from the latest turn and refuses unverified comparisons', async () => {

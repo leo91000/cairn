@@ -144,6 +144,7 @@ internal class CodeReviewState(
         val result = api.review<ReviewDetail>(chatId, "open", revision)
         currentCoroutineContext().ensureActive()
         check(result.revision.revision == revision)
+        if (detail?.revision?.revision != revision) resetRevision()
         detail = result
     }
 

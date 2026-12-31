@@ -101,10 +101,15 @@ request so rotating during creation or upload keeps the same retry identity.
 VoiceComposerTest and VisualDraftTest use synthetic input. ImagePasteCases
 exercises the native UI on both Robolectric and Android instrumentation.
 
-## Conversation code review (2026-12-29)
+## Conversation code review (2026-12-31)
 
 Both clients open a private review from the conversation, grouped by repository
-and turn, including captured local, branch and commit comparisons. They show
+and turn. Each repository lists a turn once. Android keeps the repository
+filter and scroll position when returning from the detail screen. The web
+workbench has separate repository, turn and comparison selectors. Both clients
+offer the local, branch and commit comparisons alongside the turn diff and
+can jump to the latest revision of the same comparison. They distinguish
+unavailable captures from empty patches and hide empty read counters. They show
 capture status and warnings, paths grouped by directory, renames, binary and
 truncated files, additions and deletions, Git mode changes and which side
 lacks a final newline. The initial conversation response

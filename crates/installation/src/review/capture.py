@@ -19,7 +19,9 @@ import time
 MIB = 1024 * 1024
 MAX_BLOB = MIB // 2
 MAX_STATE = 16 * MIB
-MAX_PATHS = 25000
+MAX_PATHS = 65536
+MAX_LISTING = 12 * MIB
+MAX_READ = 256 * MIB
 OPENED_NOTICE = "Opened during this turn. Compared against the initial checkout commit."
 EXCLUDED_NOTICE = "Unchanged upstream imports excluded."
 DIR = os.O_DIRECTORY | os.O_NOFOLLOW
@@ -52,6 +54,10 @@ TEMPLATES = {".env.example", ".env.sample", ".env.template"}
 
 
 class Unavailable(Exception):
+    pass
+
+
+class InventoryLimit(Unavailable):
     pass
 
 
@@ -148,6 +154,8 @@ def git(*args, limit=4 * MIB, cwd=None, descriptors=(), status=(0,)):
             if len(data) > limit and args[0] == "cat-file" and b"\0" in data:
                 # Only a binary marker is needed for oversized Git objects.
                 return b"\0"
+            if len(data) > limit and args[0] in ("ls-tree", "ls-files"):
+                raise InventoryLimit
             if len(data) > limit or process.wait() not in status:
                 raise Unavailable
             return data
@@ -257,7 +265,7 @@ def tree(commit, warnings):
     if not commit or not OID.fullmatch(commit):
         raise Unavailable
     result = {}
-    for entry in git("ls-tree", "-r", "-z", commit, "--").split(b"\0"):
+    for entry in git("ls-tree", "-r", "-z", commit, "--", limit=MAX_LISTING).split(b"\0"):
         if not entry:
             continue
         header, raw = entry.split(b"\t", 1)
@@ -268,7 +276,7 @@ def tree(commit, warnings):
             if mode == "160000":
                 warnings.add(GITLINK_WARNING)
         if len(result) > MAX_PATHS:
-            raise Unavailable
+            raise InventoryLimit
     return result
 
 
@@ -285,7 +293,17 @@ def directory(root, components):
         os.close(fd)
 
 
-def read_file(path, remaining):
+def scan_order(paths):
+    # A large asset directory sorting before src/ must not consume the
+    # whole byte budget. Recheck deferred files with the same safeguards.
+    large = []
+    for path in sorted(paths, key=lambda p: ("vendor" in p.split("/"), p)):
+        yield path, large
+    for path in large:
+        yield path, None
+
+
+def read_file(path, remaining, deferred):
     parts = path.split("/")
     with directory(".", parts[:-1]) as parent:
         info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
@@ -296,6 +314,10 @@ def read_file(path, remaining):
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_size > min(16 * MIB, remaining)):
             raise Unavailable
+
+        if deferred is not None and info.st_size > MAX_BLOB:
+            deferred.append(path)
+            return None
 
         with os.fdopen(os.open(parts[-1], READ, dir_fd=parent), "rb") as source:
             if os.fstat(source.fileno()) != info:
@@ -419,7 +441,7 @@ def canonical_text(data, rule, indexed):
 def worktree(head, committed, warnings):
     # Avoid git status and git add. Either can run arbitrary clean filters.
     listing = ["ls-files", "-t", "-z", "--stage", "--cached", "--others", "--exclude-standard"]
-    index = git(*listing)
+    index = git(*listing, limit=MAX_LISTING)
     trust_filemode = checkout_flags().get(b"core.filemode") != b"false"
     plain_symlinks = checkout_flags().get(b"core.symlinks") == b"false"
     plain_links = set()
@@ -460,14 +482,14 @@ def worktree(head, committed, warnings):
             else:
                 paths.add(path)
         if len(paths) + len(ignored) > MAX_PATHS:
-            raise Unavailable
+            raise InventoryLimit
 
     rules, binary = checkout_rules(paths, warnings)
     dirty = {}
     contents = {}
-    remaining = 256 * MIB
+    remaining = MAX_READ
     saved = 0
-    for path in sorted(committed.keys() | paths):
+    for path, deferred in scan_order(committed.keys() | paths):
         if path in ignored:
             continue
         if path not in paths:
@@ -481,7 +503,10 @@ def worktree(head, committed, warnings):
                 dirty[path] = gitlinks[path]
             continue
         try:
-            mode, data = read_file(path, remaining)
+            entry = read_file(path, remaining, deferred)
+            if entry is None:
+                continue
+            mode, data = entry
         except (FileNotFoundError, NotADirectoryError):
             mode, data = None, None
         except (OSError, Unavailable):
@@ -515,7 +540,7 @@ def worktree(head, committed, warnings):
         if committed.get(path) != blob:
             dirty[path] = blob
 
-    if git(*listing) != index or resolve("HEAD") != head:
+    if git(*listing, limit=MAX_LISTING) != index or resolve("HEAD") != head:
         raise Unavailable
     return dict(head=head, dirty=dirty, contents=contents, binary=sorted(binary), skipped=sorted(ignored),
                 conflicts=conflicts, warnings=sorted(warnings), untracked=sorted(untracked))
@@ -2194,7 +2219,8 @@ def after(root, key, digest, branch, deadline):
         else:
             start = load(root, key, digest)
         omissions.update(start.get("warnings", []))
-        initial = overlay(tree(start["head"], omissions), start)
+        starting_tree = committed if start["head"] == head else tree(start["head"], omissions)
+        initial = overlay(starting_tree, start)
         view["base"] = start["head"]
         if start["skipped"]:
             view["warnings"].append("Some paths could not be read at turn start.")
@@ -2305,12 +2331,16 @@ if __name__ == "__main__":
         resource.setrlimit(resource.RLIMIT_AS, (512 * MIB, hard))
     try:
         main()
-    except (Unavailable, TimedOut, OSError, UnicodeError, ValueError, MemoryError):
+    except (Unavailable, TimedOut, OSError, UnicodeError, ValueError, MemoryError) as error:
         if sys.argv[1:2] not in (["after"], ["progress"]):
             sys.exit(1)
         unavailable = result(None)
         unavailable["comparisons"] = []
-        unavailable["warnings"].append(
-            "Review unavailable. Check the checkout, local Git objects and capture limits."
-        )
+        if isinstance(error, InventoryLimit):
+            warning = "Too many paths or too much Git listing data for a review."
+        elif isinstance(error, TimedOut):
+            warning = "Review capture exceeded the time limit."
+        else:
+            warning = "Review unavailable. Check the checkout, local Git objects and capture limits."
+        unavailable["warnings"].append(warning)
         print(json.dumps(unavailable))

@@ -87,6 +87,8 @@ internal fun CodeReviewScreen(
             Surface(Modifier.fillMaxSize()) {
                 Column(Modifier.safeDrawingPadding().padding(horizontal = 12.dp)) {
                     val detail = state.detail
+                    val listPosition = rememberLazyListState()
+                    var selectedProject by remember { mutableStateOf<String?>(null) }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (detail != null) {
                             ActionIcon("Retour", CairnIcons.Back, !state.busy) { state.back(close) }
@@ -104,18 +106,44 @@ internal fun CodeReviewScreen(
                     if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     else HorizontalDivider()
                     state.error?.let { ReviewWarning(it) }
-                    if (detail == null) ReviewRevisions(state, prompts)
-                    else
+                    if (detail == null) {
+                        ReviewRevisions(state, prompts, listPosition, selectedProject) {
+                            selectedProject = it
+                            scope.launch { listPosition.scrollToItem(0) }
+                        }
+                    } else
                         key(detail.revision.revision) {
                             val file = detail.files.firstOrNull { it.path == state.path }
-                            if (!detail.latest && detail.revision.status != "partial")
+                            val latest =
+                                state.revisions.firstOrNull {
+                                    it.projectId == detail.revision.projectId &&
+                                        it.kind == detail.revision.kind
+                                }
+                            if (
+                                !detail.latest &&
+                                    latest != null &&
+                                    latest.revision != detail.revision.revision
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "Révision antérieure",
+                                        Modifier.weight(1f),
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
+                                    TextButton(
+                                        { state.open(latest) },
+                                        enabled = !state.busy && state.anchor == null,
+                                    ) {
+                                        Text("Ouvrir la dernière")
+                                    }
+                                }
+                            } else if (!detail.current && detail.revision.available) {
                                 ReviewWarning(
-                                    "Révision antérieure. Revenez à la liste pour ouvrir la dernière version."
+                                    if (detail.revision.status == "partial")
+                                        "Capture en cours. Le diff peut encore changer."
+                                    else "Capture incomplète. Le guide et l’envoi sont désactivés."
                                 )
-                            else if (!detail.current)
-                                ReviewWarning(
-                                    "Révision incomplète. Le guide et l’envoi nécessitent une révision vérifiée."
-                                )
+                            }
                             val position = rememberLazyListState()
                             Box(Modifier.weight(1f)) {
                                 when {
@@ -130,7 +158,8 @@ internal fun CodeReviewScreen(
                                         )
                                 }
                             }
-                            HorizontalDivider()
+                            val showNotes = detail.revision.available || detail.drafts.isNotEmpty()
+                            if (showNotes || state.notes) HorizontalDivider()
                             val editor = state.anchor
                             if (editor != null) {
                                 ReviewEditor(state, editor)
@@ -146,7 +175,7 @@ internal fun CodeReviewScreen(
                                 ) {
                                     Text("Envoyer à l’agent (${detail.drafts.size})")
                                 }
-                            } else {
+                            } else if (showNotes) {
                                 TextButton(
                                     { state.notes = true },
                                     Modifier.fillMaxWidth(),
@@ -172,72 +201,277 @@ private fun ReviewWarning(text: String) {
     )
 }
 
-private val ReviewRevision.title: String
+private val ReviewRevision.comparison: String
     get() =
-        projectName +
-            " · " +
-            when (kind) {
-                "turn" -> "Tour"
-                "local" -> "Modifications locales"
-                "branch" -> "Branche"
-                "commit" -> "Commit"
-                else -> kind
-            }
+        when (kind) {
+            "turn" -> "Tour"
+            "local" -> "Modifications locales"
+            "branch" -> "Branche"
+            "commit" -> "Commit"
+            else -> kind
+        }
 
-private fun ReviewRevision.description(): String {
-    val time = runCatching { date(Instant.parse(createdAt).toEpochMilli()) }.getOrDefault(createdAt)
-    return "$time · ${turnId.take(8)} · $status"
+private val ReviewRevision.available: Boolean
+    get() = base != null && head != null
+
+private const val OPENED_NOTICE =
+    "Opened during this turn. Compared against the initial checkout commit."
+private const val EXCLUDED_NOTICE = "Unchanged upstream imports excluded."
+
+private val ReviewRevision.summary: String
+    get() {
+        if (!available) return if (status == "partial") "Capture en cours" else "Indisponible"
+        val files = if (count == 1) "1 fichier" else "$count fichiers"
+        if (warnings.any { it != OPENED_NOTICE && it != EXCLUDED_NOTICE }) {
+            return if (count == 0) "Vérification requise" else "$files · Vérification requise"
+        }
+        return if (count == 0) "Aucun changement détecté" else files
+    }
+
+private fun ReviewRevision.comparisonLabel(choices: List<ReviewRevision>): String {
+    val attempts = choices.filter { it.kind == kind }
+    if (attempts.size < 2) return comparison
+    val index = attempts.indexOfFirst { it.revision == revision }
+    return "$comparison · Tentative ${attempts.size - index}"
 }
 
+private val ReviewRevision.time: String
+    get() = runCatching { date(Instant.parse(createdAt).toEpochMilli()) }.getOrDefault(createdAt)
+
+private val ReviewRevision.turnStatus: String
+    get() =
+        when (status) {
+            "partial",
+            "running" -> "En cours"
+            "queued",
+            "waiting" -> "En attente"
+            "failed" -> "Tour en échec"
+            "cancelled" -> "Tour arrêté"
+            "interrupted" -> "Tour interrompu"
+            "completed",
+            "succeeded" -> "Tour terminé"
+            else -> status
+        }
+
+private fun reviewWarning(text: String): String =
+    when (text) {
+        "Review unavailable. Check the checkout, local Git objects and capture limits.",
+        "Capture unavailable. A local Git checkout and Python 3 are required.",
+        "This comparison could not be verified during capture." ->
+            "Cairn n’a pas pu enregistrer cette comparaison Git. Actualiser recharge les captures existantes."
+        "Combined review output limit reached for this turn." ->
+            "Les comparaisons de ce tour dépassent la limite de taille."
+        "The initial checkout could not be verified." ->
+            "L’état initial du dépôt n’a pas pu être vérifié."
+        "Final comparison unavailable. Showing an earlier sample." ->
+            "La capture finale a échoué. Le diff affiché provient d’une capture précédente."
+        "Final comparison unavailable. Any displayed patch is an earlier sample." ->
+            "La capture finale a échoué. Tout diff visible provient d’une capture précédente."
+        "File list truncated at the review size limit." ->
+            "La liste des fichiers dépasse la limite de taille et a été tronquée."
+        "Import history is incomplete. Some changes may be imports." ->
+            "Historique incomplet. Certains changements peuvent provenir d’autres branches."
+        "The index contains unresolved conflicts." -> "Des conflits restent à résoudre."
+        "Too many paths or too much Git listing data for a review." ->
+            "La liste des fichiers du dépôt dépasse la limite de capture."
+        "Review capture exceeded the time limit." -> "Le délai de capture est dépassé."
+        "Some sparse, unreadable or oversized paths were omitted." ->
+            "Certains fichiers absents, illisibles ou trop volumineux ont été ignorés."
+        "Some paths could not be read at turn start." ->
+            "Certains fichiers étaient illisibles au début du tour."
+        "Turn baseline missing or unverifiable. No turn comparison is available." ->
+            "L’état initial du dépôt est introuvable. Essayez une autre comparaison."
+        "Origin branch or unique merge base unavailable locally. Check shallow history." ->
+            "La branche distante ou l’ancêtre commun manque dans l’historique local."
+        "First parent unavailable locally. This may be a root or a shallow checkout." ->
+            "Le commit parent manque dans l’historique local."
+        "Some patches are truncated or unavailable. Counts may be incomplete." ->
+            "Certains diffs sont tronqués ou indisponibles. Les totaux peuvent être incomplets."
+        "No verified turn comparison has arrived." -> "Aucune comparaison vérifiée pour ce tour."
+        "Commit identifiers were redacted." -> "Les identifiants des commits ont été masqués."
+        "Files with private or redacted paths were omitted." ->
+            "Les fichiers dont le chemin est privé ou masqué ont été ignorés."
+        "Some capture warnings were omitted after redaction." ->
+            "Certains avertissements ont été masqués."
+        "Some filenames are not valid UTF-8 and were omitted." ->
+            "Certains noms de fichiers ne sont pas en UTF-8 et ont été ignorés."
+        "Some unsupported filenames or paths over 256 bytes were omitted." ->
+            "Certains noms non pris en charge ou chemins de plus de 256 octets ont été ignorés."
+        "Submodules show recorded Git pointers only. Nested checkouts are not inspected." ->
+            "Seuls les pointeurs Git des sous-modules sont affichés. Leur contenu n’est pas analysé."
+        "External filters were not run. Their checkout changes may appear in the patch." ->
+            "Les filtres externes n’ont pas été exécutés. Leurs effets peuvent apparaître dans le diff."
+        "Files with unsupported or invalid working-tree encodings were omitted." ->
+            "Les fichiers dont l’encodage est invalide ou non pris en charge ont été ignorés."
+        "Git attributes unavailable. File contents omitted." ->
+            "Attributs Git indisponibles. Le contenu des fichiers a été ignoré."
+        "Git cannot verify historical attributes. Affected file contents omitted." ->
+            "Git ne peut pas vérifier les anciens attributs. Le contenu des fichiers concernés a été ignoré."
+        "Some inherited rebase changes could not be verified and may include replayed work." ->
+            "Certains changements non vérifiés peuvent provenir de commits rejoués."
+        "Reset checkout could not be verified. Comparing with the original baseline." ->
+            "Réinitialisation du dépôt non vérifiée. Comparaison avec l’état initial."
+        "Kept changes from incoming commits whose origin could not be verified." ->
+            "Les changements des commits entrants d’origine incertaine ont été conservés."
+        "Mixed edits and conflict resolutions may include upstream lines." ->
+            "Les modifications et les résolutions de conflits peuvent inclure des lignes importées."
+        "Rebase in progress. Files may be absent until later commits replay." ->
+            "Rebasage en cours. Certains fichiers peuvent manquer temporairement."
+        "The turn began with unresolved conflicts." ->
+            "Des conflits étaient déjà présents au début du tour."
+        "Ignore rules changed. Some untracked files may predate the turn." ->
+            "Les règles d’exclusion ont changé. Certains fichiers non suivis peuvent dater d’avant le tour."
+        "Some previously untracked paths are now ignored or inaccessible." ->
+            "Certains fichiers non suivis sont désormais ignorés ou inaccessibles."
+        OPENED_NOTICE -> "Dépôt ouvert pendant le tour. Comparaison avec le commit initial."
+        EXCLUDED_NOTICE -> "Les changements importés sans modification sont exclus."
+        else -> text
+    }
+
 @Composable
-private fun ReviewRevisions(state: CodeReviewState, prompts: Map<String, String>) {
+private fun ReviewRevisions(
+    state: CodeReviewState,
+    prompts: Map<String, String>,
+    position: LazyListState,
+    selected: String?,
+    select: (String?) -> Unit,
+) {
     val projects = remember(state.revisions) { state.revisions.distinctBy { it.projectId } }
-    var selected by remember { mutableStateOf<String?>(null) }
+    val projectLabels =
+        remember(projects) {
+            val counts = projects.groupingBy { it.projectName }.eachCount()
+            projects.associate { project ->
+                val name = project.projectName
+                val label = if (counts[name] == 1) name else "$name · ${project.projectId.take(8)}"
+                project.projectId to label
+            }
+        }
     val projectId = selected?.takeIf { id -> projects.any { it.projectId == id } }
-    val visible = state.revisions.filter { projectId == null || it.projectId == projectId }
+    val turns =
+        remember(state.revisions, projectId) {
+            state.revisions
+                .filter { projectId == null || it.projectId == projectId }
+                .groupBy { it.projectId to it.turnId }
+                .values
+                .map { group ->
+                    group.firstOrNull { it.kind == "turn" } ?: group.first()
+                }
+        }
+    val latest = remember(turns) { turns.distinctBy { it.projectId }.map { it.revision }.toSet() }
     if (projects.size > 1) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            item { FilterChip(projectId == null, { selected = null }, { Text("Tous les dépôts") }) }
+            item { FilterChip(projectId == null, { select(null) }, { Text("Tous les dépôts") }) }
             items(projects, key = { it.projectId }) { project ->
                 FilterChip(
                     projectId == project.projectId,
-                    { selected = project.projectId },
-                    {
-                        val duplicate = projects.count { it.projectName == project.projectName } > 1
-                        Text(
-                            project.projectName +
-                                if (duplicate) " · " + project.projectId.take(8) else ""
-                        )
-                    },
+                    { select(project.projectId) },
+                    { Text(projectLabels.getValue(project.projectId)) },
                 )
             }
         }
     }
-    LazyColumn {
+    LazyColumn(state = position, modifier = Modifier.testTag("review-turns")) {
         if (state.revisions.isEmpty() && !state.busy && state.error == null) {
             item { Text("Aucune révision disponible.", Modifier.padding(vertical = 16.dp)) }
         }
-        items(visible, key = { it.revision }) { revision ->
-            Column(
+        items(turns, key = { it.revision }) { revision ->
+            val prompt = prompts[revision.turnId]?.takeIf { it.isNotBlank() }
+            val project = projectLabels.getValue(revision.projectId)
+            Row(
                 Modifier.fillMaxWidth()
-                    .clickable(enabled = !state.busy, role = Role.Button) {
-                        state.open(revision)
-                    }
-                    .padding(vertical = 12.dp)
+                    .clickable(enabled = !state.busy, role = Role.Button) { state.open(revision) }
+                    .padding(vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(revision.title, style = MaterialTheme.typography.titleMedium)
-                prompts[revision.turnId]?.let {
-                    Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            if (prompt == null) "${revision.turnId.take(8)} · ${revision.time}"
+                            else "$project · ${revision.time}",
+                            modifier = Modifier.weight(1f, fill = false),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (revision.revision in latest)
+                            Text(
+                                "Dernier tour",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                    }
+                    Text(
+                        prompt ?: "$project · ${revision.comparison}",
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        revision.summary +
+                            if (
+                                revision.status == "completed" ||
+                                    (revision.status == "partial" && !revision.available)
+                            )
+                                ""
+                            else " · ${revision.turnStatus}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color =
+                            if (revision.available && revision.count > 0)
+                                MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
-                Text(revision.description(), style = MaterialTheme.typography.bodySmall)
-                Text(
-                    "${revision.count} fichier(s)" +
-                        if (revision.warnings.isEmpty()) "" else " · Vérification requise",
-                    color = MaterialTheme.colorScheme.primary,
+                Icon(
+                    CairnIcons.Right,
+                    null,
+                    Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
             HorizontalDivider()
         }
+    }
+}
+
+@Composable
+private fun ReviewComparison(state: CodeReviewState, revision: ReviewRevision) {
+    val choices =
+        state.revisions.filter {
+            it.projectId == revision.projectId && it.turnId == revision.turnId
+        }
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        if (choices.size > 1) {
+            TextButton({ expanded = true }, enabled = !state.busy) {
+                Text(revision.comparisonLabel(choices))
+                Icon(CairnIcons.Down, "Choisir la comparaison", Modifier.size(18.dp))
+            }
+            DropdownMenu(expanded, { expanded = false }) {
+                choices.forEach { item ->
+                    DropdownMenuItem(
+                        text = {
+                            Column {
+                                Text(item.comparisonLabel(choices))
+                                Text(item.summary, style = MaterialTheme.typography.bodySmall)
+                            }
+                        },
+                        trailingIcon = {
+                            if (item.revision == revision.revision)
+                                Icon(CairnIcons.Check, "Sélectionnée")
+                        },
+                        onClick = {
+                            expanded = false
+                            if (item.revision != revision.revision) state.open(item)
+                        },
+                    )
+                }
+            }
+        } else Text(revision.comparison, style = MaterialTheme.typography.labelLarge)
     }
 }
 
@@ -268,50 +502,66 @@ private fun ReviewFiles(
     LazyColumn(Modifier.testTag("review-files"), state = position) {
         item {
             Text(
-                revision.title,
+                revision.projectName,
                 Modifier.padding(top = 12.dp),
                 style = MaterialTheme.typography.titleMedium,
             )
             prompt?.let { Text(it, maxLines = 2, overflow = TextOverflow.Ellipsis) }
-            Text(revision.description(), style = MaterialTheme.typography.bodySmall)
+            Text(
+                "${revision.time} · ${revision.turnStatus}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ReviewComparison(state, revision)
             if (revision.head != null || revision.base != null) {
                 Text(
                     "${revision.base?.take(12) ?: "—"} → ${revision.head?.take(12) ?: "—"}",
                     fontFamily = FontFamily.Monospace,
                 )
             }
-            revision.warnings.forEach { ReviewWarning(it) }
+            if (detail.files.isEmpty()) {
+                Text(
+                    revision.summary,
+                    Modifier.padding(vertical = 12.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+            if (revision.warnings.isNotEmpty()) {
+                Text(
+                    revision.warnings.joinToString(" ", transform = ::reviewWarning),
+                    Modifier.padding(vertical = 6.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (detail.current) {
                 TextButton(state::showGuide, enabled = !state.busy) { Text("Guide de revue") }
                 state.guide?.let { Text(it, Modifier.padding(bottom = 12.dp)) }
             }
-            if (detail.files.isNotEmpty())
-                SearchField("Filtrer par chemin", filter) { state.filter = it }
+            if (detail.files.isEmpty()) return@item
+            SearchField("Filtrer par chemin", filter) { state.filter = it }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "$readCount / ${detail.files.size} fichiers lus",
                     Modifier.weight(1f),
                     color = MaterialTheme.colorScheme.primary,
                 )
-                if (detail.files.isNotEmpty())
-                    FilterChip(
-                        selected = unread,
-                        onClick = { state.unreadOnly = !unread },
-                        label = { Text("Non lus") },
-                    )
-            }
-            if (detail.files.isNotEmpty()) {
-                LinearProgressIndicator(
-                    progress = { readCount.toFloat() / detail.files.size },
-                    modifier = Modifier.fillMaxWidth(),
+                FilterChip(
+                    selected = unread,
+                    onClick = { state.unreadOnly = !unread },
+                    label = { Text("Non lus") },
                 )
-                if (groups.isEmpty())
-                    Text(
-                        if (unread && readCount == detail.files.size) "Tous les fichiers sont lus."
-                        else "Aucun fichier correspondant.",
-                        Modifier.padding(vertical = 12.dp),
-                    )
             }
+            LinearProgressIndicator(
+                progress = { readCount.toFloat() / detail.files.size },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (groups.isEmpty())
+                Text(
+                    if (unread && readCount == detail.files.size) "Tous les fichiers sont lus."
+                    else "Aucun fichier correspondant.",
+                    Modifier.padding(vertical = 12.dp),
+                )
         }
         groups.forEach { (folder, files) ->
             val hidden = collapsed[folder] == true && filter.isEmpty()

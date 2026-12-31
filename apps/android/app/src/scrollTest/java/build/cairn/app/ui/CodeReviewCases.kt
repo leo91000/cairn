@@ -55,19 +55,21 @@ abstract class CodeReviewCases {
     private fun MockWebServer.mount(
         refresh: State<String> = mutableStateOf("initial"),
         timeline: List<TimelineCard> = emptyList(),
+        open: String? = "Atlas · Tour",
+        messages: List<ChatMessage> = emptyList(),
     ) {
         val api = CairnApi(url("/"), NoOpSessionVault(), installationId = "fixture")
         compose.setContent {
             CairnTheme {
                 CodeReviewScreen(
                     api,
-                    Chat(id = "chat", revision = refresh.value),
+                    Chat(id = "chat", revision = refresh.value, messages = messages),
                     timeline,
                     { throw it },
                 ) {}
             }
         }
-        click("Atlas · Tour")
+        open?.let { click(it) }
     }
 
     private fun await(text: String) {
@@ -131,6 +133,181 @@ abstract class CodeReviewCases {
         compose.onNodeWithText("**literal**").assertExists()
         compose.onNodeWithText("src/a.kt").performClick()
         compose.onNodeWithText("Keep red").assertDoesNotExist()
+    }
+
+    @Test
+    fun keepsRepositoryFilterWhenReturningToTurns() {
+        MockWebServer().use { server ->
+            val first = revision.copy(status = "completed")
+            val second =
+                first.copy(
+                    projectName = "Studio",
+                    projectId = "studio",
+                    revision = "studio-1",
+                    count = 1,
+                )
+            val previous =
+                first.copy(
+                    turnId = "turn-2",
+                    revision = "rev-2",
+                    count = 7,
+                    createdAt = "2026-01-02T02:25:00Z",
+                )
+            val empty =
+                first.copy(
+                    turnId = "turn-3",
+                    revision = "rev-3",
+                    count = 0,
+                    createdAt = "2026-01-02T01:15:00Z",
+                )
+            val messages =
+                listOf(
+                    ChatMessage(id = first.turnId, text = "Update the checkout form"),
+                    ChatMessage(
+                        id = previous.turnId,
+                        text = "Add keyboard navigation to search results",
+                    ),
+                    ChatMessage(id = empty.turnId, text = "Check the layout on a small screen"),
+                )
+            server.reply(ReviewList(listOf(first, second, previous, empty)))
+            server.reply(detail.copy(revision = first))
+            server.mount(open = null, messages = messages)
+            await("2 fichiers")
+            compose.onAllNodesWithText(messages.first().text).assertCountEquals(2)
+            click("Atlas")
+            compose.onNodeWithText("1 fichier").assertDoesNotExist()
+            click(messages.first().text)
+            await("a.txt")
+            compose.onNodeWithContentDescription("Retour").performClick()
+            await("2 fichiers")
+            compose.onNodeWithText("1 fichier").assertDoesNotExist()
+            click("Tous les dépôts")
+            await("1 fichier")
+        }
+    }
+
+    @Test
+    fun groupsComparisonsAndDistinguishesUnavailableFromUnchanged() {
+        MockWebServer().use { server ->
+            val missing =
+                revision.copy(
+                    base = null,
+                    head = null,
+                    count = 0,
+                    status = "completed",
+                    warnings =
+                        listOf(
+                            "Review unavailable. Check the checkout, local Git objects and capture limits."
+                        ),
+                )
+            val local =
+                revision.copy(
+                    revision = "rev-local",
+                    kind = "local",
+                    count = 0,
+                    status = "cancelled",
+                )
+            server.reply(ReviewList(listOf(missing, local)))
+            server.reply(detail.copy(revision = missing, files = emptyList()))
+            server.reply(detail.copy(revision = local, files = emptyList()))
+            server.mount(open = null)
+            await("Indisponible")
+            compose.onNodeWithText("Modifications locales").assertDoesNotExist()
+            click("Atlas · Tour")
+            await("Tour")
+            compose.onNodeWithText("Cairn n’a pas pu", substring = true).assertExists()
+            compose.onNodeWithText("0 / 0 fichiers lus").assertDoesNotExist()
+            compose.onNodeWithText("Annotations (0)").assertDoesNotExist()
+            click("Tour")
+            click("Modifications locales")
+            await("Aucun changement détecté")
+            compose.onNodeWithText("Tour arrêté", substring = true).assertExists()
+            compose.onNodeWithText("Indisponible").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun distinguishesAPendingCaptureFromAnInterruptedAttempt() {
+        MockWebServer().use { server ->
+            val pending =
+                revision.copy(
+                    base = null,
+                    head = null,
+                    count = 0,
+                    status = "partial",
+                    warnings = listOf("No verified turn comparison has arrived."),
+                )
+            val interrupted = pending.copy(revision = "older", status = "interrupted")
+            val captured = revision.copy(revision = "captured", status = "completed")
+            server.reply(ReviewList(listOf(pending, interrupted)))
+            server.reply(detail.copy(revision = pending, files = emptyList(), latest = false))
+            server.reply(detail.copy(revision = interrupted, files = emptyList(), latest = false))
+            server.reply(ReviewList(listOf(captured, interrupted)))
+            server.reply(detail.copy(revision = interrupted, files = emptyList(), latest = false))
+            server.reply(detail.copy(revision = captured))
+            server.mount(open = null)
+            await("Capture en cours")
+            click("Atlas · Tour")
+            click("Tour · Tentative 2")
+            click("Tour · Tentative 1")
+            await("Indisponible")
+            compose.onNodeWithText("Aucune comparaison vérifiée pour ce tour.").assertExists()
+            compose.onNodeWithContentDescription("Actualiser").performClick()
+            click("Ouvrir la dernière")
+            await("a.txt")
+        }
+    }
+
+    @Test
+    fun distinguishesTurnsWithNoPromptAndRepositoriesWithTheSameName() {
+        MockWebServer().use { server ->
+            val earlier = revision.copy(revision = "rev-b", turnId = "turn-2")
+            val other = revision.copy(revision = "rev-c", projectId = "second")
+            server.reply(ReviewList(listOf(revision, earlier, other)))
+            server.mount(open = null)
+            await("Atlas · second · Tour")
+            compose.onAllNodesWithText("Atlas · repo · Tour").assertCountEquals(2)
+            compose.onAllNodesWithText("turn-1 · ", substring = true).assertCountEquals(2)
+            compose.onNodeWithText("turn-2 · ", substring = true).assertExists()
+        }
+    }
+
+    @Test
+    fun listsAnOmissionEvenWhenNoChangesWereCaptured() {
+        MockWebServer().use { server ->
+            val omitted =
+                revision.copy(
+                    status = "completed",
+                    count = 0,
+                    warnings = listOf("Some sparse, unreadable or oversized paths were omitted."),
+                )
+            server.reply(ReviewList(listOf(omitted)))
+            server.mount(open = null)
+            await("Vérification requise")
+            compose.onNodeWithText("Aucun changement détecté").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun opensTheLatestRevisionWithoutCarryingOverThePreviousDiff() {
+        MockWebServer().use { server ->
+            val newer = revision.copy(revision = "rev-b", turnId = "turn-2")
+            val refresh = mutableStateOf("first")
+            server.reply(ReviewList(listOf(revision)))
+            server.reply(detail)
+            server.reply(ReviewPage(listOf(ReviewDiffLine(newLine = 1, text = "old diff"))))
+            server.reply(ReviewList(listOf(newer, revision)))
+            server.reply(detail.copy(latest = false))
+            server.reply(detail.copy(revision = newer))
+            server.mount(refresh)
+            click("a.txt")
+            await("+ old diff")
+            compose.runOnIdle { refresh.value = "second" }
+            click("Ouvrir la dernière")
+            await("b.txt")
+            compose.onNodeWithText("+ old diff").assertDoesNotExist()
+            compose.onNodeWithText("Révision antérieure").assertDoesNotExist()
+        }
     }
 
     @Test
@@ -349,7 +526,7 @@ abstract class CodeReviewCases {
             server.reply(ReviewList(listOf(newer, revision)))
             server.mount()
             click("Guide de revue")
-            await("Révision antérieure. Revenez à la liste pour ouvrir la dernière version.")
+            await("Ouvrir la dernière")
             compose.onNodeWithText("Guide A").assertDoesNotExist()
         }
     }
@@ -367,7 +544,7 @@ abstract class CodeReviewCases {
             click("Guide de revue")
             await("Guide A")
             compose.mainClock.advanceTimeBy(5100)
-            await("Révision antérieure. Revenez à la liste pour ouvrir la dernière version.")
+            await("Ouvrir la dernière")
             compose.onNodeWithText("Guide A").assertDoesNotExist()
             assertEquals(5, server.requestCount)
         }
@@ -400,7 +577,7 @@ abstract class CodeReviewCases {
                 entry.copy(chatId = "other", content = prompt.copy(text = "Unrelated request"))
             server.reply(ReviewList(listOf(revision)))
             server.reply(detail)
-            server.mount(timeline = listOf(entry, foreign))
+            server.mount(timeline = listOf(entry, foreign), open = prompt.text)
             await(prompt.text)
             compose.onNodeWithContentDescription("Retour").performClick()
             await(prompt.text)

@@ -17,11 +17,15 @@ import {
 import { analytics } from '../analytics'
 import { api } from '../api'
 import {
+  comparisonAttempt,
+  comparisonSummary,
   groupReviewFiles,
   reviewFileDetails,
   reviewProjects,
   reviewSession,
   reviewTitles,
+  reviewTurns,
+  reviewTurnTitle,
 } from '../code-review'
 import { guardChatInput } from '../guard-chat-input'
 import {
@@ -70,8 +74,10 @@ const {
 
 const selected = computed(() => review.value?.revision)
 const projects = computed(() => reviewProjects(revisions.value))
-const comparisons = computed(() => revisions.value.filter(item => item.projectId === selected.value?.projectId))
-const latest = computed(() => comparisons.value.find(item => item.kind === selected.value?.kind))
+const repository = computed(() => revisions.value.filter(item => item.projectId === selected.value?.projectId))
+const turns = computed(() => reviewTurns(repository.value))
+const comparisons = computed(() => repository.value.filter(item => item.turnId === selected.value?.turnId))
+const latest = computed(() => repository.value.find(item => item.kind === selected.value?.kind))
 const titles = computed(() => reviewTitles(props.chat, props.timeline))
 const kinds = {
   turn: 'Turn',
@@ -82,14 +88,15 @@ const kinds = {
 const time = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
 
 function label(item: Revision) {
-  const title = titles.value.get(item.turnId) || item.turnId.slice(0, 8)
-  return `${kinds[item.kind]} · ${time.format(new Date(item.createdAt))} · ${title} · ${item.count} ${item.count === 1 ? 'file' : 'files'}`
+  const title = reviewTurnTitle(item.turnId, titles.value)
+  const date = time.format(new Date(item.createdAt))
+  return [title, date, comparisonSummary(item)].filter(Boolean).join(' · ')
 }
 
 function selectProject(id: string) {
   const candidates = revisions.value.filter(item => item.projectId === id)
   const sameTurn = candidates.find(item => item.turnId === selected.value?.turnId && item.kind === selected.value?.kind)
-  void refresh((sameTurn ?? candidates[0])?.revision)
+  void refresh((sameTurn ?? reviewTurns(candidates)[0])?.revision)
 }
 
 const view = ref<'files' | 'diff' | 'drafts' | 'guide'>('diff')
@@ -217,7 +224,7 @@ watch([
       <div class="flex shrink-0 items-center gap-2 border-b border-line px-5 py-3 phone:grid phone:grid-cols-[minmax(0,1fr)_auto] phone:px-3">
         <template v-if="selected">
           <select
-            class="w-1/4 phone:w-full"
+            class="min-w-0 w-1/4 phone:w-full"
             aria-label="Repository"
             :value="selected.projectId"
             :disabled="busy"
@@ -228,14 +235,25 @@ watch([
             </option>
           </select>
           <select
-            class="flex-1 phone:col-span-2 phone:row-start-2"
-            aria-label="Turn and comparison"
+            class="min-w-0 flex-1 phone:col-span-2 phone:row-start-2"
+            aria-label="Turn"
+            :value="turns.find(item => item.turnId === selected?.turnId)?.revision"
+            :disabled="busy"
+            @change="refresh(($event.target as HTMLSelectElement).value)"
+          >
+            <option v-for="item in turns" :key="item.turnId" :value="item.revision">
+              {{ label(item) }}
+            </option>
+          </select>
+          <select
+            class="min-w-0 w-1/4 phone:col-span-2 phone:row-start-3 phone:w-full"
+            aria-label="Comparison"
             :value="selected.revision"
             :disabled="busy"
             @change="refresh(($event.target as HTMLSelectElement).value)"
           >
             <option v-for="item in comparisons" :key="item.revision" :value="item.revision">
-              {{ label(item) }}
+              {{ kinds[item.kind] }}{{ comparisonAttempt(item, comparisons) }} · {{ comparisonSummary(item) }}
             </option>
           </select>
         </template>
@@ -260,7 +278,7 @@ watch([
       <template v-if="review && selected">
         <div class="max-h-32 shrink-0 overflow-auto border-b border-line px-5 py-2 text-xs text-muted phone:px-3">
           <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
-            <span class="font-semibold capitalize text-ink">{{ selected.status }}</span>
+            <span class="font-semibold text-ink">{{ selected.status === 'partial' ? 'Capture in progress' : `Turn ${selected.status}` }}</span>
             <code v-if="selected.base || selected.head" :title="[selected.base, selected.head].filter(Boolean).join(' → ')">
               {{ selected.base?.slice(0, 10) || 'Unknown base' }} → {{ selected.head?.slice(0, 10) || 'Working tree' }}
             </code>
@@ -271,11 +289,10 @@ watch([
               :value="readCount"
               :max="review.files.length"
             />
-            <span class="tabular-nums">{{ readCount }}/{{ review.files.length }} read</span>
-            <template v-if="!review.latest">
-              <strong class="text-warning">{{ provisional ? 'Capture in progress' : 'Earlier revision' }}</strong>
+            <span v-if="review.files.length" class="tabular-nums">{{ readCount }}/{{ review.files.length }} read</span>
+            <template v-if="!review.latest && latest && latest.revision !== selected.revision">
+              <strong class="text-warning">Earlier revision</strong>
               <button
-                v-if="latest && latest.revision !== selected.revision"
                 class="font-semibold text-accent underline"
                 :disabled="busy"
                 @click="refresh(latest.revision)"
@@ -283,15 +300,32 @@ watch([
                 Open latest
               </button>
             </template>
+            <strong v-else-if="!review.latest && !provisional && selected.base && selected.head" class="text-warning">Incomplete capture</strong>
           </div>
           <p v-for="(warning, index) in selected.warnings" :key="index" class="mt-1 wrap-anywhere text-warning">
             {{ warning }}
           </p>
         </div>
 
-        <div class="flex min-h-60 flex-1 flex-col">
+        <div v-if="(!selected.head || !selected.base) && !review.drafts.length && view !== 'drafts'" class="p-5" role="status">
+          <h3 class="font-semibold text-ink">
+            {{ provisional ? 'Waiting for the first comparison' : 'Comparison unavailable' }}
+          </h3>
+          <p v-if="provisional" class="mt-1 text-muted">
+            Refresh after the next capture to see changes.
+          </p>
+          <p v-else class="mt-1 text-muted">
+            {{ comparisons.some(item => item.base && item.head) ? 'Choose another comparison for this turn.' : 'Refreshing reloads saved captures. It cannot recover a missing comparison.' }}
+          </p>
+        </div>
+        <div v-else class="flex min-h-60 flex-1 flex-col">
           <div class="flex shrink-0 gap-1 border-b border-line px-4 py-2 phone:px-2" role="group" aria-label="Review sections">
-            <button class="section-button" :aria-pressed="view === 'files'" @click="view = 'files'">
+            <button
+              v-if="review.files.length"
+              class="section-button"
+              :aria-pressed="view === 'files'"
+              @click="view = 'files'"
+            >
               Files
             </button>
             <button class="section-button" :aria-pressed="view === 'diff'" @click="view = 'diff'">
@@ -306,7 +340,7 @@ watch([
           </div>
           <div class="flex min-h-0 flex-1">
             <aside
-              v-show="view === 'files' || view === 'diff'"
+              v-show="review.files.length && (view === 'files' || view === 'diff')"
               class="flex min-h-0 w-full flex-col overflow-auto overscroll-contain bg-canvas"
               :class="{ 'file-sidebar': view === 'diff' }"
               aria-label="Changed files"
@@ -360,7 +394,7 @@ watch([
 
             <section v-if="view === 'diff'" class="flex min-h-0 min-w-0 flex-1 flex-col" aria-label="File diff">
               <p v-if="!file" class="p-5 text-muted">
-                No file changes to display for this comparison.
+                {{ comparisonSummary(selected) }}
               </p>
               <template v-else>
                 <div class="flex max-h-32 shrink-0 items-center gap-2 overflow-auto border-b border-line px-4 py-3">

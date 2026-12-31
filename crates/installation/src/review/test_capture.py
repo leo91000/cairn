@@ -3044,6 +3044,65 @@ class Capture(unittest.TestCase):
         self.assertTrue(current.exists())
         self.assertTrue(outside.exists())
 
+    def test_large_checkout_retains_edits_beyond_the_old_listing_limits(self):
+        # Build a real tree and index over 4 MiB without writing thousands
+        # of distinct objects. Keep the fixture out of the measured patch.
+        blob = self.git("rev-parse", "HEAD:a.txt")
+        paths = [f"vendor/pkg{i // 100:04}/src/{'x' * 64}/{i:05}.rs" for i in range(30000)]
+        subprocess.run(
+            ["/usr/bin/git", "update-index", "--index-info"],
+            cwd=self.repo, env=self.env, check=True,
+            input="".join(f"100644 {blob}\t{path}\n" for path in paths).encode(),
+        )
+        self.git("checkout-index", "-a")
+        self.git("commit", "-m", "Vendor dependencies")
+        self.before()
+        self.write("z.rs", "added after dependencies\n")
+        self.write(paths[-1], "edited dependency\n")
+        view = self.after()
+        self.assertEqual([paths[-1], "z.rs"], [f["path"] for f in view["files"]])
+        self.assertEqual(1, view["files"][1]["added"])
+
+    def test_read_budget_prioritizes_source_and_still_reads_deferred_files(self):
+        # Either asset can fit alone but would crowd out the source if
+        # processed in alphabetical order.
+        self.write("a.bin", b"x" * (512 * 1024 + 1))
+        self.write("vendor/dep.txt", "x" * (512 * 1024))
+        self.write("z.txt", "before\n" * 200)
+        self.commit("Assets before code")
+        self.script = SCRIPT.replace("MAX_READ = 256 * MIB", "MAX_READ = MAX_BLOB + 1024")
+        self.before()
+        self.write("z.txt", "after\n" * 200)
+        view = self.after()
+        self.assertEqual(["z.txt"], [f["path"] for f in view["files"]])
+        self.assertTrue(view["warnings"])
+
+        self.script = SCRIPT
+        self.key = uuid.uuid4().hex
+        self.before()
+        self.write("a.bin", b"y" * (512 * 1024 + 1))
+        self.assertEqual(["a.bin"], [f["path"] for f in self.after()["files"]])
+
+    def test_edit_outside_the_read_budget_is_not_a_clean_comparison(self):
+        self.write("vendor/dep.txt", "a" * 2048)
+        self.commit("Dependency")
+        self.script = SCRIPT.replace("MAX_READ = 256 * MIB", "MAX_READ = 1024")
+        self.before()
+        self.write("vendor/dep.txt", "b" * 2048)
+        view = self.after()
+        self.assertEqual([], view["files"])
+        self.assertIn("Some sparse, unreadable or oversized paths were omitted.", view["warnings"])
+
+    def test_inventory_limits_report_the_cause_without_a_partial_tree(self):
+        self.digest = ""
+        for smaller in (("MAX_PATHS = 65536", "MAX_PATHS = 1"),
+                        ("MAX_LISTING = 12 * MIB", "MAX_LISTING = 32")):
+            self.script = SCRIPT.replace(*smaller)
+            view = self.after()
+            self.assertIsNone(view["head"])
+            self.assertEqual([], view["files"])
+            self.assertIn("Too many paths", str(view["warnings"]))
+
     def test_file_list_cap_and_stale_state_cleanup(self):
         self.before()
         snapshot = self.repo.parent / ".cairn-review" / (self.key + ".snapshot")

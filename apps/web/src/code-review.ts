@@ -126,6 +126,36 @@ export function reviewProjects(revisions: readonly Revision[]) {
   return projects
 }
 
+// The catalogue is newest first. A retention boundary may leave a turn
+// without its net comparison. Keep its remaining snapshots reachable.
+export function reviewTurns(revisions: readonly Revision[]) {
+  return [...Map.groupBy(revisions, item => item.turnId).values()].map(group => group.find(item => item.kind === 'turn') ?? group[0]!)
+}
+
+export function reviewTurnTitle(turnId: string, titles: ReadonlyMap<string, string>) {
+  return titles.get(turnId) || `Turn ${turnId.slice(0, 8)}`
+}
+
+export function comparisonSummary(item: Revision) {
+  if (!item.base || !item.head)
+    return item.status === 'partial' ? 'Capture in progress' : 'Unavailable'
+
+  const incomplete = item.warnings.some(warning =>
+    warning !== 'Opened during this turn. Compared against the initial checkout commit.'
+    && warning !== 'Unchanged upstream imports excluded.')
+  const files = item.count ? `${item.count} ${item.count === 1 ? 'file' : 'files'}` : ''
+  if (incomplete)
+    return files ? `${files} · Check warnings` : 'Check warnings'
+  return files || 'No changes detected'
+}
+
+export function comparisonAttempt(item: Revision, choices: readonly Revision[]) {
+  const attempts = choices.filter(choice => choice.kind === item.kind)
+  if (attempts.length < 2)
+    return ''
+  return ` · Attempt ${attempts.length - attempts.indexOf(item)}`
+}
+
 export function groupReviewFiles(files: ReviewFile[], filter: string, unreadOnly = false) {
   const groups = new Map<string, ReviewFile[]>()
   const query = filter.trim().toLowerCase()
@@ -148,8 +178,16 @@ export function groupReviewFiles(files: ReviewFile[], filter: string, unreadOnly
 // Never present a different turn just because its patch is larger.
 function initialRevision(revisions: Revision[]) {
   const turn = revisions.find(item => item.kind === 'turn')
-  return revisions.find(item => item.turnId === turn?.turnId && item.kind === 'turn' && item.count)
-    ?? turn ?? revisions[0]
+  const seen = new Set<string>()
+  for (const item of revisions) {
+    if (item.kind !== 'turn' || item.turnId !== turn?.turnId || seen.has(item.projectId))
+      continue
+    seen.add(item.projectId)
+    if (item.count)
+      return item
+  }
+
+  return turn ?? revisions[0]
 }
 
 export function reviewSession(request: <T>(body: Request, signal: AbortSignal) => Promise<T>) {

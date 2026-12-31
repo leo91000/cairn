@@ -4,7 +4,13 @@ The composer lets you choose **Codex**, **Claude Code**, **OpenCode** or **Antig
 
 ## Review code changes
 
-Open **Review changes** in the conversation menu. Select a repository and turn.
+Open **Review changes** in the conversation menu. Select a repository and turn,
+then choose a comparison. The turn list shows one entry per request in each
+repository. **Unavailable** means the comparison could not be captured.
+**No changes detected** means the scan found no changes in the files it could
+read. Check warnings for omissions. Refresh reloads stored captures and cannot
+reconstruct missing ones. **Open latest** switches to the newest revision of
+the same comparison in the same repository.
 The turn view compares files as the agent found them with the files at the end,
 including edits it committed. Other views show changes left outside HEAD, the
 branch since its merge base with the configured origin branch, or the last
@@ -74,8 +80,10 @@ description keeps comparisons, drafts and read marks. A deleted project or a
 change of checkout path, origin, source, source mode or base branch makes
 earlier comparisons and drafts unavailable.
 
-Each checkout is bounded to 25,000 paths, 256 MiB of working file reads,
-16 MiB per working file and 8 MiB of saved dirty text. The turn baseline is
+Each checkout is bounded to 65,536 paths and 12 MiB per Git tree or index
+listing. The scan reads up to 256 MiB of working files, up to 16 MiB each,
+and saves up to 8 MiB of dirty text. It reads files up to 512 KiB first,
+prioritizing paths outside vendor directories within each size group. The turn baseline is
 private to the workload home and checked by digest. Retries reuse it until a
 new turn replaces it. Cleanup also removes abandoned samples older than a day
 on subsequent starts. A lost baseline makes the comparison unavailable.
