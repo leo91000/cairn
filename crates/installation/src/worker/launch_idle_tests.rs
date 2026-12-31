@@ -98,6 +98,9 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
     service
         .worker
         .set_activity_refusal_grace(Duration::from_secs(3));
+    service
+        .worker
+        .set_observation_retry_grace(Duration::from_secs(5));
     let state = controller.clone();
     let router = Router::new().route(
         &format!("/internal/execution/{node}/runs/{attempt}/environment"),
@@ -117,6 +120,7 @@ async fn fixture(provider: Provider, window: Duration) -> Fixture {
                         *state.activity.lock().unwrap() += 1;
                         let failure = *state.unreachable.lock().unwrap();
                         if let Some((status, code)) = failure {
+                            let _reply = state.replies.lock().await;
                             return (status, Json(json!({ "code": code }))).into_response();
                         }
                         let refusal = *state.activity_refusal.lock().unwrap();
@@ -1763,6 +1767,280 @@ async fn a_container_check_that_answers_again_keeps_the_hold() {
         })
         .await;
     assert!(resumed);
+}
+
+/// A gateway answers for a node it cannot reach.
+const NODE_LOST: (StatusCode, &str) = (StatusCode::GATEWAY_TIMEOUT, "");
+const NODE_LOST_ERROR: &str = "Execution environment rejected the request.";
+
+impl Fixture {
+    async fn lose_node(&self) {
+        // The last answer reported a container and nothing else.
+        self.activity_after(2).await;
+        *self.controller.unreachable.lock().unwrap() = Some(NODE_LOST);
+        // A second request proves the first failure was answered by waiting.
+        self.activity_after(2).await;
+        assert!(!self.controller.closed.load(Ordering::SeqCst));
+    }
+
+    async fn events(&self, kind: &'static str) -> Vec<String> {
+        let id = self.id();
+        self.service
+            .store
+            .read(move |db| {
+                let mut rows =
+                    db.0.prepare("SELECT text FROM events WHERE chat_id=? AND type=?")?;
+                let texts = rows.query_map([id.as_str(), kind], |row| row.get(0))?;
+                Ok(texts.collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn assert_interrupted(&self, message: &str) {
+        let saved = self.checkpoint.snapshot().await;
+        let settled = saved.settled().unwrap();
+        assert_eq!(settled.status, RunStatus::Failed);
+        assert_eq!(settled.error.as_deref(), Some(message));
+        assert_eq!(self.events("error").await, [message]);
+        assert_eq!(self.events("diagnostic").await, [""; 0]);
+        let run = self.service.store.run_state(&self.id()).await.unwrap();
+        assert!(run.recovery_pending, "the fence still owes its stop");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_node_ends_a_finished_turn_hold_without_releasing_its_environment() {
+    for provider in [Provider::Claude, Provider::Codex] {
+        let fixture = fixture(provider, WINDOW).await;
+        fixture.controller.containers.store(true, Ordering::SeqCst);
+        fixture.controller.fences.store(true, Ordering::SeqCst);
+        // The node does not confirm the stop either.
+        *fixture.controller.disk.lock().unwrap() = Disk::Refused;
+        assert!(!fixture.hold(fixture.lose_node()).await);
+        fixture.assert_closed_quietly().await;
+        assert_eq!(fixture.events("diagnostic").await, [NODE_UNANSWERED]);
+        let run = fixture
+            .service
+            .store
+            .run_state(&fixture.id())
+            .await
+            .unwrap();
+        assert!(run.recovery_pending);
+        let attempt = fixture.service.store.attempt(&fixture.attempt).await;
+        assert!(!attempt.unwrap().unwrap().released);
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_answers_again_keeps_the_hold() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let resumed = fixture
+        .hold(async {
+            fixture.lose_node().await;
+            *fixture.controller.unreachable.lock().unwrap() = None;
+            // Past the period of the first failure.
+            fixture.activity_after(6).await;
+            assert!(!fixture.controller.closed.load(Ordering::SeqCst));
+            fixture.follow_up(|_| {}).await;
+        })
+        .await;
+    assert!(resumed);
+    fixture.assert_no_error().await;
+}
+
+#[tokio::test]
+async fn a_node_lost_with_unfinished_work_still_reports_the_interruption() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Work {
+        /// Its start was sent; the environment has not reported it yet.
+        Job,
+        /// The environment reported work the manager has no record of.
+        Unrecorded,
+        /// The environment was still classifying its full disk.
+        Disk,
+        Wait,
+    }
+    for work in [Work::Job, Work::Unrecorded, Work::Disk, Work::Wait] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        fixture.controller.containers.store(true, Ordering::SeqCst);
+        let unrecorded = work == Work::Unrecorded;
+        fixture.controller.jobs.store(unrecorded, Ordering::SeqCst);
+        let frozen = work == Work::Disk;
+        fixture.controller.frozen.store(frozen, Ordering::SeqCst);
+        let resumed = fixture
+            .hold(async {
+                fixture.lose_node().await;
+                let (id, attempt) = (fixture.id(), fixture.attempt.clone());
+                let begin = move |db: &mut crate::store::Db<'_>| {
+                    match work {
+                        Work::Job => {
+                            db.0.execute(
+                                "INSERT INTO background_jobs VALUES('request',?,?,NULL,'hash',NULL)",
+                                rusqlite::params![id, attempt],
+                            )?;
+                        }
+                        Work::Unrecorded | Work::Disk => {}
+                        Work::Wait => {
+                            let mut chat = db.conversation(&id)?.unwrap();
+                            chat.wakeup = Some(serde_json::from_value(json!({
+                                "id": "wake", "messageId": "first", "reason": "Wait",
+                                "seconds": 600, "createdAt": now(), "wakeAt": now() + 600_000,
+                            }))?);
+                            db.save_conversation(&chat)?;
+                        }
+                    }
+                    Ok(())
+                };
+                fixture.service.store.transaction(begin).await.unwrap();
+            })
+            .await;
+        assert!(!resumed, "{work:?}");
+        fixture.assert_interrupted(NODE_LOST_ERROR).await;
+    }
+}
+
+#[tokio::test]
+async fn a_lost_node_keeps_a_finished_turn_whose_goal_continues() {
+    let fixture = fixture(Provider::Codex, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let id = fixture.id();
+    let wake = "goal:first";
+    assert!(crate::chats::goals::owns(wake));
+    let schedule = move |db: &mut crate::store::Db<'_>| {
+        let mut chat = db.conversation(&id)?.unwrap();
+        chat.wakeup = Some(serde_json::from_value(json!({
+            "id": wake, "messageId": "first", "reason": "Goal",
+            "seconds": 600, "createdAt": now(), "wakeAt": now() + 600_000,
+        }))?);
+        db.save_conversation(&chat)
+    };
+    fixture.service.store.transaction(schedule).await.unwrap();
+    assert!(!fixture.hold(fixture.lose_node()).await);
+    fixture.assert_closed_quietly().await;
+    assert_eq!(fixture.events("diagnostic").await, [NODE_UNANSWERED]);
+    let id = fixture.id();
+    let read = move |db: &mut crate::store::Db<'_>| Ok(db.conversation(&id)?.unwrap().wakeup);
+    let wakeup = fixture.service.store.transaction(read).await.unwrap();
+    assert_eq!(wakeup.unwrap().id, wake);
+}
+
+#[tokio::test]
+async fn a_controller_fault_after_a_lost_node_is_still_reported() {
+    let fixture = fixture(Provider::Claude, WINDOW).await;
+    fixture.controller.containers.store(true, Ordering::SeqCst);
+    let resumed = fixture
+        .hold(async {
+            fixture.lose_node().await;
+            *fixture.controller.unreachable.lock().unwrap() =
+                Some((StatusCode::BAD_GATEWAY, protocol::CONTROL_INTERRUPTED));
+        })
+        .await;
+    assert!(!resumed);
+    let message = "Execution controller failed to complete the control request.";
+    fixture.assert_interrupted(message).await;
+}
+
+#[tokio::test]
+async fn a_node_lost_after_its_last_job_ended_keeps_the_finished_turn() {
+    for refused in [false, true] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        let controller = &fixture.controller;
+        controller.containers.store(true, Ordering::SeqCst);
+        controller.jobs.store(true, Ordering::SeqCst);
+        let (id, attempt) = (fixture.id(), fixture.attempt.clone());
+        let start = move |db: &mut crate::store::Db<'_>| {
+            // Only a refusal can say that unrecorded work ended.
+            if !refused {
+                db.0.execute(
+                    "INSERT INTO background_jobs VALUES('request',?,?,NULL,'hash',NULL)",
+                    rusqlite::params![id, attempt],
+                )?;
+            }
+            Ok(())
+        };
+        fixture.service.store.transaction(start).await.unwrap();
+        let resumed = fixture
+            .hold(async {
+                fixture.activity_after(1).await;
+                let reply = controller.replies.lock().await;
+                fixture.activity_after(1).await;
+                // This answer still reports work. The next one is a failure once
+                // the job's outcome is recorded, or first a refusal.
+                if refused {
+                    *controller.activity_refusal.lock().unwrap() = Some(INTERNAL);
+                } else {
+                    *controller.unreachable.lock().unwrap() = Some(NODE_LOST);
+                }
+                drop(reply);
+                let finish = |db: &mut crate::store::Db<'_>| {
+                    let outcome = r#"{"state":"finished"}"#;
+                    db.0.execute("UPDATE background_jobs SET outcome=?", [outcome])?;
+                    Ok(())
+                };
+                fixture.service.store.transaction(finish).await.unwrap();
+                if refused {
+                    fixture.activity_after(1).await;
+                    *controller.unreachable.lock().unwrap() = Some(NODE_LOST);
+                }
+            })
+            .await;
+        assert!(!resumed);
+        fixture.assert_closed_quietly().await;
+        assert_eq!(fixture.events("diagnostic").await, [NODE_UNANSWERED]);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_node_leaves_a_queued_message_or_a_requested_stop_in_charge() {
+    // A late change commits after the last request of the period was sent.
+    for (stop, late) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = fixture(Provider::Codex, WINDOW).await;
+        fixture.controller.containers.store(true, Ordering::SeqCst);
+        let id = fixture.id();
+        let resumed = fixture
+            .hold(async {
+                fixture.lose_node().await;
+                let reply = if late {
+                    let reply = fixture.controller.replies.lock().await;
+                    fixture.activity_after(1).await;
+                    Some(reply)
+                } else {
+                    None
+                };
+                if stop {
+                    let request = move |db: &mut crate::store::Db<'_>| {
+                        db.change_run(
+                            &id,
+                            crate::runs::RunChanges {
+                                cancel_requested_at: Some(Some(now())),
+                                ..Default::default()
+                            },
+                        )
+                    };
+                    fixture.service.store.transaction(request).await.unwrap();
+                } else {
+                    fixture.queue_follow_up(|_| {}).await;
+                }
+                if late {
+                    // The owner decides without this answer.
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+                drop(reply);
+            })
+            .await;
+        assert_eq!(resumed, !stop);
+        fixture.assert_no_error().await;
+        assert_eq!(fixture.events("diagnostic").await, [""; 0]);
+        let saved = fixture.checkpoint.snapshot().await;
+        if stop {
+            assert_eq!(saved.settled().unwrap().status, RunStatus::Cancelled);
+        } else {
+            assert_eq!(fixture.status().await, RunStatus::Running);
+            assert_eq!(saved.held_environment.unwrap().attempt, fixture.attempt);
+        }
+    }
 }
 
 #[tokio::test]

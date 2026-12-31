@@ -15,6 +15,9 @@ const INTERNAL: &str = "An internal error occurred. Check the server logs.";
 
 const FOLLOW_UP_FAILURE: &str = "The follow-up turn failed.";
 
+const REQUEST_WITHOUT_ANSWER: &str =
+    "Environment request outcome is unknown; do not restart this job.";
+
 const CODEX_ROUTING_FAILURE: &str = "workspace routing discovery timed out";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +38,8 @@ struct JobsController {
     containers: AtomicBool,
     /// How often the environment could not list its containers, once it fails.
     container_checks_failed: AtomicUsize,
+    /// Requests that reached the node while it answered none.
+    unanswered: AtomicUsize,
     observation_interruption: tokio::sync::Mutex<Option<ObservationInterruption>>,
     observation_interrupted: tokio::sync::Notify,
     disk_recovery_observed: tokio::sync::Notify,
@@ -144,6 +149,11 @@ async fn serve_jobs_controller(
     request: Request,
 ) -> Response {
     let path = request.uri().path().to_owned();
+    if state.unreachable() {
+        // A lost node never sends response headers.
+        state.unanswered.fetch_add(1, Ordering::SeqCst);
+        return std::future::pending().await;
+    }
     if path.ends_with("/environment") {
         let bytes = axum::body::to_bytes(request.into_body(), 256 * 1024)
             .await
@@ -399,7 +409,9 @@ async fn serve_jobs_controller(
                 return Json(json!({})).into_response();
             }
             assert!(
-                state.codex_failure() || state.root.join("fail-claude-quota").exists(),
+                state.codex_failure()
+                    || state.root.join("fail-claude-quota").exists()
+                    || state.unanswered.load(Ordering::SeqCst) > 0,
                 "Managed job continuation replaced its environment",
             );
             assert!(
@@ -426,6 +438,7 @@ async fn serve_jobs_controller(
         return Json(json!({})).into_response();
     }
     if request.method() == "DELETE" && path.starts_with("/runs/") {
+        let flush_failed = state.root.join("flush-failed").exists();
         if let Some(turn) = request
             .uri()
             .query()
@@ -439,13 +452,15 @@ async fn serve_jobs_controller(
         state.delete_requested.store(true, Ordering::SeqCst);
         state.jobs.lock().await.close().await.unwrap();
         state.deleted.store(true, Ordering::SeqCst);
-        if matches!(
-            state.deadline,
-            Some(
-                DeadlineCase::FlushFailedOnDelete
-                    | DeadlineCase::ShutdownDuringWaitWithFlushFailure
+        if flush_failed
+            || matches!(
+                state.deadline,
+                Some(
+                    DeadlineCase::FlushFailedOnDelete
+                        | DeadlineCase::ShutdownDuringWaitWithFlushFailure
+                )
             )
-        ) {
+        {
             return Json(json!({ "StatusCode": 70, "FinalizationFailed": true })).into_response();
         }
         return Json(json!({})).into_response();
@@ -615,6 +630,7 @@ async fn jobs_fixture(
         activity: tokio::sync::Notify::new(),
         containers: AtomicBool::new(false),
         container_checks_failed: AtomicUsize::new(0),
+        unanswered: AtomicUsize::new(0),
         observation_interruption: tokio::sync::Mutex::new(None),
         observation_interrupted: tokio::sync::Notify::new(),
         disk_recovery_observed: tokio::sync::Notify::new(),
@@ -2313,8 +2329,10 @@ async fn event_texts(fixture: &Fixture, run: &str, kind: &str) -> Vec<String> {
 }
 
 /// Finish a turn that reports a blocker for the person and leaves a container
-/// running, then stop Docker from answering.
-async fn blocked_turn_with_silent_docker() -> (
+/// running, with a background job when `job` says so.
+async fn blocked_turn(
+    job: bool,
+) -> (
     Fixture,
     Arc<JobsController>,
     tokio::task::JoinHandle<()>,
@@ -2330,6 +2348,14 @@ async fn blocked_turn_with_silent_docker() -> (
         .until(&run, |run| run["sessionId"] == "fixture-session")
         .await;
     let plan = state.turns.lock().await[0].0.clone();
+    if job {
+        let command = format!(
+            "echo started >> '{}/job-starts'; sleep 600",
+            state.root.display()
+        );
+        let arguments = json!({ "name": "Server", "command": command });
+        workspace_call(&plan, "start_job", arguments, 70).await;
+    }
     workspace_call(
         &plan,
         "report_outcome",
@@ -2353,7 +2379,18 @@ async fn blocked_turn_with_silent_docker() -> (
         .await
         .expect("the finished turn did not keep its environment");
     assert_eq!(fixture.worker_active_runs().await, Some(1));
+    (fixture, state, server, chat, completed)
+}
 
+/// As `blocked_turn`, then stop Docker from answering.
+async fn blocked_turn_with_silent_docker() -> (
+    Fixture,
+    Arc<JobsController>,
+    tokio::task::JoinHandle<()>,
+    String,
+    Value,
+) {
+    let (fixture, state, server, chat, completed) = blocked_turn(false).await;
     tokio::fs::write(state.root.join("docker-silent"), "")
         .await
         .unwrap();
@@ -2422,6 +2459,142 @@ async fn failed_container_checks_neither_reach_the_next_turn_nor_hide_its_own_fa
     assert_eq!(shown["error"], FOLLOW_UP_FAILURE, "{shown}");
     let errors = event_texts(&fixture, &run, "error").await;
     assert!(!errors.iter().any(|text| text == INTERNAL), "{errors:?}");
+    fixture.stop(false).await;
+    server.abort();
+}
+
+/// How long a lost node can keep the owner of a finished turn undecided: one
+/// request without an answer and the retries after it, with a margin.
+const NODE_LOSS_DECISION: Duration = Duration::from_secs(90);
+
+impl JobsController {
+    fn unreachable(&self) -> bool {
+        self.root.join("node-unreachable").exists()
+    }
+
+    async fn lose_node(&self) {
+        let marker = self.root.join("node-unreachable");
+        tokio::fs::write(marker, "").await.unwrap();
+    }
+
+    async fn recover_node(&self) {
+        let marker = self.root.join("node-unreachable");
+        tokio::fs::remove_file(marker).await.unwrap();
+    }
+}
+
+/// Wait until the owner gave up its environment while the node is still lost.
+async fn until_hold_ended(fixture: &Fixture, run: &str) {
+    eventually(NODE_LOSS_DECISION, Duration::from_millis(100), async || {
+        fixture.checkpoint(run).await["heldEnvironment"]
+            .is_null()
+            .then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_finished_blocked_chat_keeps_its_outcome_when_its_node_is_lost() {
+    let (mut fixture, state, server, chat, completed) = blocked_turn(false).await;
+    let run = text(&completed, "chatId").to_owned();
+    state.lose_node().await;
+    until_hold_ended(&fixture, &run).await;
+
+    let detail = read_chat(&fixture, &chat).await;
+    let shown = &detail["execution"];
+    assert_eq!(event_texts(&fixture, &run, "error").await, [""; 0]);
+    assert_eq!(shown["status"], "succeeded", "{shown}");
+    assert!(shown["error"].is_null(), "{shown}");
+    assert_eq!(shown["outcome"], completed["outcome"]);
+    let notices = event_texts(&fixture, &run, "diagnostic").await;
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(notices[0].starts_with("Cairn lost contact with this environment"));
+
+    // The next message cannot start while the old environment may still run.
+    fixture
+        .service
+        .chat_send(&chat, message("Try again"))
+        .await
+        .unwrap();
+    let asked = state.unanswered.load(Ordering::SeqCst);
+    eventually(
+        WORKER_FIXTURE_TIMEOUT,
+        Duration::from_millis(100),
+        async || (state.unanswered.load(Ordering::SeqCst) > asked + 1).then_some(()),
+    )
+    .await;
+    let waiting = fixture.service.store.run(&run).await.unwrap();
+    assert_eq!(waiting["recoveryPending"], true, "{waiting}");
+    assert_eq!(waiting["chatExecution"], completed["chatExecution"]);
+    assert!(waiting["error"].is_null(), "{waiting}");
+    assert!(!state.deleted.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1);
+
+    // Its stop is confirmed once the node answers; only then a turn starts.
+    state.recover_node().await;
+    fixture
+        .until(&run, |run| {
+            run["status"] == "succeeded"
+                && run["chatExecution"]["messageId"] != completed["chatExecution"]["messageId"]
+        })
+        .await;
+    assert!(state.deleted.load(Ordering::SeqCst));
+    let turns = state.turns.lock().await;
+    assert_eq!(turns.len(), 2);
+    assert_ne!(turns[0].0["id"], turns[1].0["id"]);
+    drop(turns);
+    assert_eq!(event_texts(&fixture, &run, "error").await, [""; 0]);
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_lost_node_does_not_hide_a_failed_workspace_flush() {
+    let (mut fixture, state, server, chat, completed) = blocked_turn(false).await;
+    let run = text(&completed, "chatId").to_owned();
+    tokio::fs::write(state.root.join("flush-failed"), "")
+        .await
+        .unwrap();
+    state.lose_node().await;
+    until_hold_ended(&fixture, &run).await;
+    let held = fixture.service.store.run(&run).await.unwrap();
+    assert_eq!(held["status"], "succeeded", "{held}");
+    assert_eq!(held["recoveryPending"], true, "{held}");
+
+    state.recover_node().await;
+    fixture.until(&run, |run| run["status"] == "failed").await;
+    let detail = read_chat(&fixture, &chat).await;
+    let shown = &detail["execution"];
+    let error = text(shown, "error");
+    assert!(error.contains("filesystem could not be flushed"), "{shown}");
+    assert_eq!(state.turns.lock().await.len(), 1, "no turn was replayed");
+    fixture.stop(false).await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_lost_node_still_reports_a_job_whose_outcome_is_unknown() {
+    let (mut fixture, state, server, chat, completed) = blocked_turn(true).await;
+    let run = text(&completed, "chatId").to_owned();
+    state.lose_node().await;
+    until_hold_ended(&fixture, &run).await;
+    assert_eq!(
+        event_texts(&fixture, &run, "error").await,
+        [REQUEST_WITHOUT_ANSWER]
+    );
+    assert!(!state.deleted.load(Ordering::SeqCst));
+
+    state.recover_node().await;
+    fixture.until(&run, |run| run["status"] == "failed").await;
+    fixture.until_worker_quiescent().await;
+    let detail = read_chat(&fixture, &chat).await;
+    let shown = &detail["execution"];
+    assert_eq!(shown["status"], "failed", "{shown}");
+    assert_eq!(shown["error"], REQUEST_WITHOUT_ANSWER, "{shown}");
+    assert!(state.deleted.load(Ordering::SeqCst));
+    assert_eq!(state.turns.lock().await.len(), 1, "no turn was replayed");
+    let starts = tokio::fs::read_to_string(state.root.join("job-starts")).await;
+    assert_eq!(starts.unwrap(), "started\n", "the job was not replayed");
     fixture.stop(false).await;
     server.abort();
 }
