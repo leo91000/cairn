@@ -7,6 +7,9 @@ use cairn_installation::background_jobs::{
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+#[path = "recovered_start.rs"]
+mod recovered_start;
+
 const QUOTA_FAILURE: &str =
     "Usage limit reached for Antigravity. Check this account's quota or connect another account.";
 
@@ -89,6 +92,13 @@ impl JobsController {
         if index == 1 && self.root.join("fail-follow-up").exists() {
             return Some(json!({ "message": FOLLOW_UP_FAILURE, "codexErrorInfo": "badRequest" }));
         }
+        if index == 1 && self.root.join("fail-wakeup-startup").exists() {
+            return Some(json!({
+                "code": "cairn_startup_timeout",
+                "recoveryPhase": "startup",
+                "message": "Codex initialize request timed out.",
+            }));
+        }
         (index == 0 && self.root.join("fail-codex-routing").exists())
             .then(|| json!({ "message": CODEX_ROUTING_FAILURE, "codexErrorInfo": "other" }))
     }
@@ -100,11 +110,15 @@ impl JobsController {
             return;
         }
         let index = turns.len();
-        let output = format!(
-            "{}\n{}\n",
-            json!({"type":"thread.started","thread_id":"fixture-session"}),
-            json!({"type":"chat.delivered","messageId":plan["chat"]["execution"]["messageId"]})
-        );
+        let output = if index == 1 && self.root.join("fail-wakeup-startup").exists() {
+            String::new()
+        } else {
+            format!(
+                "{}\n{}\n",
+                json!({"type":"thread.started","thread_id":"fixture-session"}),
+                json!({"type":"chat.delivered","messageId":plan["chat"]["execution"]["messageId"]})
+            )
+        };
         let packet = json!({"offset":1,"event":{"type":"output","stderr":false,"data":STANDARD.encode(output)}});
         turns.push((plan, vec![packet], false));
         drop(turns);

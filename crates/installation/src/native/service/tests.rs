@@ -1881,6 +1881,29 @@ async fn submitted_unit_exit_before_dispatch_preserves_only_the_unsent_turn_rece
     }
 }
 
+/// The relay of a recovered start relies on this answer to stop watching it.
+#[tokio::test]
+async fn a_retired_recovery_environment_reports_that_its_start_has_no_receipt() {
+    use crate::background_jobs::controller::{Control, TURN_RECEIPT_TERMINAL};
+
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let turn = crate::config::id();
+    let plan = json!({ "turnId": turn, "nativeRecoveryBeforeBootMs": 1 });
+    controller
+        .environments
+        .lock()
+        .await
+        .insert(attempt.clone(), Control::for_plan(plan.clone()));
+    controller.retire_environment(&attempt, &plan, None).await;
+
+    let mut start = request(&format!("/runs/{attempt}/turn/{turn}/start"), &Value::Null);
+    *start.method_mut() = axum::http::Method::GET;
+    let error = route(controller, start).await.unwrap_err();
+    assert_eq!(error.status, 503);
+    assert_eq!(error.code.as_deref(), Some(TURN_RECEIPT_TERMINAL));
+}
+
 #[tokio::test]
 async fn recovered_admission_refusal_survives_removal_of_the_live_controller() {
     use crate::background_jobs::controller::{

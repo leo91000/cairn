@@ -105,6 +105,14 @@ to read a delayed cursor for an on-time start. A lost start response allows one 
 same cursor read without submitting the turn again. Explicit recovery
 cutoffs, execution limits, cancellation and lease fencing remain in force.
 
+A recovered continuation keeps the cutoff of the environment it replaces, which
+can be hours away. This leaves room for a long storage wait or a slow workspace
+preparation. The client stops watching earlier when the start can no longer
+happen: after 30 seconds if the controller has neither the environment nor a
+receipt for the turn, or after eight minutes without an answer from a connected
+environment or an advance in preparation. The delivery then follows the same
+rules as one that reaches its cutoff, and the input is not replayed.
+
 For the first native message the manager records both the message ID and
 the controller turn ID. It asks the controller to seal that turn when fencing
 the attempt. Only an authenticated refusal for the matching attempt and turn
