@@ -1209,7 +1209,7 @@ impl RunCheckpoint {
         Ok(())
     }
 
-    fn settle_initial_refusal(&mut self, db: &Db<'_>, id: &str) -> Result<bool> {
+    fn settle_initial_refusal(&mut self, db: &Db<'_>, id: &str, refusal: &str) -> Result<bool> {
         let Some(record) = db.run_record(id)? else {
             return Ok(false);
         };
@@ -1259,13 +1259,21 @@ impl RunCheckpoint {
             return Ok(true);
         }
 
+        let explain = |outcome: &str| {
+            crate::background_jobs::controller::shown_no_start_reason(refusal).map_or_else(
+                || format!("{outcome}."),
+                |reason| format!("{outcome}: {reason}"),
+            )
+        };
+
         // A no-send proof alone says nothing about whether retry can help.
         // Only a transient loss of the relay while awaiting startup qualifies.
         // A completed refusal, Stop or time-limit outcome stays terminal.
         if !interrupted && self.settled().is_none() && run.status == RunStatus::Queued {
-            let failure = Settled::pending_failure(
-                "Native preparation failed before delivery. Your message and workspace were preserved.",
-            );
+            let failure = Settled::pending_failure(&format!(
+                "{} Your message and workspace were preserved.",
+                explain("Native preparation failed before delivery"),
+            ));
             self.settled = Some(Some(failure));
         }
         if !interrupted
@@ -1283,17 +1291,19 @@ impl RunCheckpoint {
 
         let cause = crate::run_retry::Cause {
             kind: crate::run_retry::FailureKind::Connection,
-            message: "Native startup was interrupted before the agent received your message."
-                .into(),
+            message: explain(
+                "Native startup was interrupted before the agent received your message",
+            ),
             startup: true,
         };
         self.retry_cause = Some(Some(cause.clone()));
         if super::retry::schedule_in(db, id, self, run, &record.boundary, cause)? {
             self.settled = Some(None);
         } else {
-            self.settled = Some(Some(Settled::pending_failure(
-                "Native preparation stopped before delivery. Automatic retries are exhausted. Your message and workspace were preserved.",
-            )));
+            self.settled = Some(Some(Settled::pending_failure(&format!(
+                "{} Automatic retries are exhausted. Your message and workspace were preserved.",
+                explain("Native preparation stopped before delivery"),
+            ))));
         }
         Ok(true)
     }
@@ -1307,7 +1317,7 @@ impl RunCheckpoint {
         if self.runner_id() == Some(&refusal.attempt_id)
             && self.initial_native_input() == Some(&refusal.turn_id)
         {
-            return self.settle_initial_refusal(db, run_id);
+            return self.settle_initial_refusal(db, run_id, &refusal.message);
         }
         let had_unobserved_stop = self.antigravity_unobserved_stop_for.is_some();
         let input = self.launched_turn.clone();

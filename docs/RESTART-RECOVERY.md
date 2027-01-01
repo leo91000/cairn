@@ -133,6 +133,15 @@ the original message stays held. Explicitly resuming the queue starts a new
 session in the same workspace using the current queued message, respecting
 edits and withdrawals. Check for possible prior effects before resuming.
 
+When the preparation or the connection of a native environment fails before its
+agent receives the input, its refusal also keeps the first 512 characters of that
+error, which a first message shows in its conversation. Once the worker has read
+the controller's own failure, that message is not retried: the proof that nothing
+was sent does not say that a retry would help. A relay lost before that verdict is
+retried as described below, and the retry shows the same error. The conversation
+may not name a stop that the node decides itself, such as an expired lease or a
+full disk. The node keeps that reason in its own logs.
+
 After fencing a startup interruption, an unsent first message can retry on the same run and workspace
 without a saved provider session. The usual [retry budget](adr/0063-bounded-agent-error-recovery.md)
 allows five retries with delays of 5, 10, 20, 40 and 80 seconds plus jitter,

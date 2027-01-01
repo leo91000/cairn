@@ -2319,6 +2319,14 @@ async fn native_preparation_deadline_requeues_the_unsent_first_message_after_fen
     let retry = run.retry.unwrap();
     assert_eq!(retry.attempt, 1);
     assert!(retry.next_attempt_at.unwrap() > now());
+    // A lost relay can still be retried, and the refusal says what stopped it.
+    assert_eq!(
+        retry.cause.message,
+        concat!(
+            "Native startup was interrupted before the agent received your message: ",
+            "Native preparation stopped before workload launch."
+        )
+    );
     let saved = RunCheckpoint::load(&service.store, &id)
         .await
         .unwrap()
@@ -2395,6 +2403,13 @@ async fn native_initial_refusal_cannot_replay_an_earlier_launch_or_reset_a_spent
             failed.pending_native_start_error = None;
             assert!(failed.settle_native_recovery_refusal_in(db, "run", &proof)?);
             assert_eq!(failed.settled().unwrap().status, RunStatus::Failed);
+            assert_eq!(
+                failed.settled().unwrap().error.as_deref(),
+                Some(concat!(
+                    "Native preparation failed before delivery: Unsent. ",
+                    "Your message and workspace were preserved."
+                ))
+            );
             assert!(!failed.has_provider_retry_reservation());
 
             assert!(saved.settle_native_recovery_refusal_in(db, "run", &proof)?);
@@ -2410,7 +2425,13 @@ async fn native_initial_refusal_cannot_replay_an_earlier_launch_or_reset_a_spent
             assert_eq!(state.status, RunStatus::Failed);
             assert!(state.retry.unwrap().next_attempt_at.is_none());
             let error = state.error.unwrap();
-            assert!(error.contains("exhausted"));
+            assert_eq!(
+                error,
+                concat!(
+                    "Native preparation stopped before delivery: Unsent. ",
+                    "Automatic retries are exhausted. Your message and workspace were preserved."
+                )
+            );
 
             // Re-observing the same settlement cannot duplicate the status.
             let published = RunCheckpoint::load_in(db, "run")?.unwrap();
