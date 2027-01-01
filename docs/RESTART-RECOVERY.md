@@ -113,8 +113,9 @@ nor a receipt for the turn, or after eight minutes without an advance in
 preparation or an answer from a connected environment. Windows nodes report no
 advance, so their preparation has eight minutes in total.
 
-If that environment recorded its own exit code, such as a helper error, the turn
-fails with it. Otherwise the delivery stays uncertain. Before the cutoff, a
+The turn fails with its reason if stopping that environment proves that the input
+was never sent, or if the environment recorded its own exit code, such as a
+helper error. Otherwise the delivery stays uncertain. Before the cutoff, a
 scheduled Codex wakeup then goes through the same check as
 [a lost answer](#dispatched-native-continuations). Other continuations ask for a
 new message. The input is never replayed blindly.

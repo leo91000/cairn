@@ -357,7 +357,7 @@ async fn a_scheduled_continuation_recovers_from_a_lost_start_long_before_the_cut
     assert_eq!(replacements[1]["chat"]["reconcileNativeInput"], true);
     drop(replacements);
 
-    fixture.stop(false).await;
+    // The manager refuses connections while it exits, so the node leaves first.
     heartbeats.abort();
     if let Err(error) = heartbeats.await {
         assert!(
@@ -365,6 +365,7 @@ async fn a_scheduled_continuation_recovers_from_a_lost_start_long_before_the_cut
             "the manager refused the node: {error}"
         );
     }
+    fixture.stop(false).await;
     server.abort();
     local.abort();
 }
