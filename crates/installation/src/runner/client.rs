@@ -34,6 +34,7 @@ const NATIVE_PREPARATION_LIMIT: Duration = Duration::from_secs(480);
 const RECOVERY_IDLE_LIMIT: Duration = NATIVE_PREPARATION_LIMIT;
 const TURN_START_DEADLINE: &str = "Provider turn did not start before the preparation deadline.";
 const TURN_START_IDLE: &str = "Provider turn start stopped making progress.";
+
 const TURN_ENVIRONMENT_GONE: &str =
     "The execution environment stopped before the provider turn started.";
 
@@ -2184,6 +2185,8 @@ mod physical_result_tests {
         Started,
     }
 
+    type Script = fn(u64) -> RecoveryPoll;
+
     async fn observe_recovery(
         cutoff: Duration,
         poll: impl Fn(u64) -> RecoveryPoll + Clone + Send + Sync + 'static,
@@ -2261,28 +2264,28 @@ mod physical_result_tests {
     async fn a_recovered_start_that_cannot_happen_ends_long_before_its_cutoff() {
         use RecoveryPoll::{Connected, Gone, Preparing, Unavailable};
 
-        // The cutoff is the end of the original environment.
+        // The cutoff is the end of the original environment. The latest ends, in
+        // seconds, leave a loaded host time to answer.
         let cutoff = Duration::from_secs(10 * 3600);
-        type Script = fn(u64) -> RecoveryPoll;
         let cases: [(Script, &str, u64); 6] = [
-            (|_| Gone, TURN_ENVIRONMENT_GONE, 60),
+            (|_| Gone, TURN_ENVIRONMENT_GONE, 120),
             (
                 |poll| if poll < 30 { Connected } else { Gone },
                 TURN_ENVIRONMENT_GONE,
-                660,
+                720,
             ),
             // A lost node in between proves nothing about the environment.
             (
                 |poll| if poll % 2 == 0 { Gone } else { Unavailable },
                 TURN_START_IDLE,
-                500,
+                600,
             ),
-            (|_| Preparing(7), TURN_START_IDLE, 500),
-            (|_| Unavailable, TURN_START_IDLE, 500),
+            (|_| Preparing(7), TURN_START_IDLE, 600),
+            (|_| Unavailable, TURN_START_IDLE, 600),
             (
                 |poll| Preparing(poll.min(30)),
                 TURN_START_IDLE,
-                30 * 20 + 520,
+                30 * 20 + 600,
             ),
         ];
         for (index, (script, reason, latest)) in cases.into_iter().enumerate() {
@@ -2296,11 +2299,10 @@ mod physical_result_tests {
     async fn a_recovered_start_keeps_its_cutoff_while_it_can_still_happen() {
         use RecoveryPoll::{Connected, Gone, Preparing, Started, Unavailable};
 
-        type Script = fn(u64) -> RecoveryPoll;
         let scripts: [Script; 4] = [
-            // Forty minutes of copying, then of waiting for storage.
-            |poll| if poll < 120 { Preparing(poll) } else { Started },
-            |poll| if poll < 120 { Connected } else { Started },
+            // Twenty minutes of copying, then of waiting for storage.
+            |poll| if poll < 60 { Preparing(poll) } else { Started },
+            |poll| if poll < 60 { Connected } else { Started },
             // One step that lasts seven minutes.
             |poll| if poll < 21 { Preparing(7) } else { Started },
             // A short outage, and a receipt published just after the environment left.

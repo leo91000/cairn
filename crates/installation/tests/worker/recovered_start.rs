@@ -359,6 +359,12 @@ async fn a_scheduled_continuation_recovers_from_a_lost_start_long_before_the_cut
 
     fixture.stop(false).await;
     heartbeats.abort();
+    if let Err(error) = heartbeats.await {
+        assert!(
+            error.is_cancelled(),
+            "the manager refused the node: {error}"
+        );
+    }
     server.abort();
     local.abort();
 }
