@@ -1881,6 +1881,80 @@ async fn submitted_unit_exit_before_dispatch_preserves_only_the_unsent_turn_rece
     }
 }
 
+/// Every failed preparation ends in this 409, so the answer must tell them apart.
+#[tokio::test]
+async fn a_start_that_fails_before_dispatch_reports_its_cause() {
+    use crate::background_jobs::{
+        controller::Control, protocol::NATIVE_RECOVERY_ADMISSION_REFUSED,
+    };
+
+    let (_root, controller) = fixture().await;
+    let timeout = "Native workload startup was not confirmed.";
+    let oversized = "\u{1}\"é".repeat(4096);
+    // The environment's own connection can fail after its unit was submitted,
+    // and the manager can fence the attempt before that environment retires.
+    for (cause, connected, fenced) in [
+        (timeout, false, false),
+        (timeout, true, false),
+        (timeout, true, true),
+        (&oversized, false, false),
+    ] {
+        let attempt = crate::config::id();
+        let turn = crate::config::id();
+        let plan = json!({ "turnId": turn });
+        let control = Control::for_plan(plan.clone());
+        controller
+            .environments
+            .lock()
+            .await
+            .insert(attempt.clone(), control.clone());
+        let failure = Error::timeout(cause);
+        if connected {
+            control.fail_with(failure.clone()).await;
+        }
+        if fenced {
+            let path = format!("/runs/{attempt}?turn={turn}");
+            let mut stop = request(&path, &Value::Null);
+            *stop.method_mut() = axum::http::Method::DELETE;
+            let _ = route(controller.clone(), stop).await.unwrap();
+        }
+        // Closing a failed connection can fail in turn, without being the cause.
+        let closing = Error::unavailable("Native workload termination is not confirmed.");
+        let ended = if connected { &closing } else { &failure };
+        controller
+            .retire_environment(&attempt, &plan, Some(ended))
+            .await;
+
+        let get = |operation: &str| {
+            let path = format!("/runs/{attempt}/turn/{turn}/{operation}");
+            let mut request = request(&path, &Value::Null);
+            *request.method_mut() = axum::http::Method::GET;
+            request
+        };
+        let refused = route(controller.clone(), get("start")).await.unwrap_err();
+        assert_eq!(refused.status, 409);
+        assert_eq!(
+            refused.code.as_deref(),
+            Some(NATIVE_RECOVERY_ADMISSION_REFUSED)
+        );
+        assert!(!refused.message.is_empty() && cause.starts_with(&refused.message));
+        if cause == timeout {
+            assert_eq!(refused.message, timeout);
+        }
+
+        // The manager reads the same proof through a 4 KiB limit.
+        let receipt = route(controller.clone(), get("native-recovery-refusal"))
+            .await
+            .unwrap();
+        let receipt = axum::body::to_bytes(receipt.into_body(), 4096)
+            .await
+            .unwrap();
+        let receipt: Value = serde_json::from_slice(&receipt).unwrap();
+        assert_eq!(receipt["message"], refused.message);
+        assert!(receipt.get("capacity").is_none());
+    }
+}
+
 /// The relay of a recovered start relies on this answer to stop watching it.
 #[tokio::test]
 async fn a_retired_recovery_environment_reports_that_its_start_has_no_receipt() {

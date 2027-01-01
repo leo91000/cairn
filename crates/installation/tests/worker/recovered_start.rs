@@ -260,46 +260,171 @@ async fn serve_native_node(State(state): State<Arc<NativeNode>>, request: Reques
     serve_jobs_controller(State(state.jobs.clone()), request).await
 }
 
+/// A conversation whose message waits for the manager to start it on a native node.
+struct NativeChat {
+    fixture: Fixture,
+    jobs: Arc<JobsController>,
+    node: Arc<NativeNode>,
+    id: String,
+    servers: [tokio::task::JoinHandle<()>; 2],
+}
+
+impl NativeChat {
+    async fn send(serve: fn(Arc<NativeNode>) -> Router, text: &str) -> Self {
+        let (mut fixture, jobs, local) = jobs_fixture(None).await;
+        let node = NativeNode::enroll(&fixture, jobs.clone()).await;
+        let execution = serve(node.clone());
+        let app = Router::new().nest(&format!("/internal/execution/{}", node.id), execution);
+        let (transport, server) = common::serve_locally(app).await;
+        common::reconfigure(&mut fixture.service, |config| config.public_url = transport).await;
+        let service = fixture.service.clone();
+        let agent = json!({
+            "name": "Native",
+            "access": { "backend": "native", "nodes": [node.id] },
+        });
+        let agent = service.agent_fixture(agent, None).await.unwrap();
+        let id = cairn_installation::native::policy::CALLER
+            .scope(Some(OWNER.into()), async {
+                let chat = service
+                    .chat_create(json!({ "agentId": agent["id"] }))
+                    .await
+                    .unwrap();
+                let chat = self::text(&chat, "id").to_owned();
+                service.chat_send(&chat, message(text)).await.unwrap();
+                chat
+            })
+            .await;
+        Self {
+            fixture,
+            jobs,
+            node,
+            id,
+            servers: [server, local],
+        }
+    }
+
+    async fn stop(mut self, heartbeats: tokio::task::JoinHandle<()>) {
+        // The manager refuses connections while it exits, so the node leaves first.
+        heartbeats.abort();
+        if let Err(error) = heartbeats.await {
+            assert!(
+                error.is_cancelled(),
+                "the manager refused the node: {error}"
+            );
+        }
+        self.fixture.stop(false).await;
+        for server in self.servers {
+            server.abort();
+        }
+    }
+}
+
+const PREPARATION_FAILURE: &str = "Native workload startup was not confirmed.";
+
+/// A native controller whose preparation fails before it can reach the agent.
+async fn serve_failed_preparation(
+    State(state): State<Arc<NativeNode>>,
+    request: Request,
+) -> Response {
+    let path = request.uri().path().to_owned();
+    let parts = path.trim_matches('/').split('/').collect::<Vec<_>>();
+    match (request.method().as_str(), parts.as_slice()) {
+        ("POST", ["runs", attempt]) => {
+            let mut starts = state.replacements.lock().await;
+            starts.push(json!({ "id": attempt }));
+            Json(json!({})).into_response()
+        }
+        ("GET", ["runs", _, "turn", _, "start"]) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": PREPARATION_FAILURE,
+                "code": "native_recovery_admission_refused",
+            })),
+        )
+            .into_response(),
+        ("GET", ["runs", attempt, "turn", turn, "native-recovery-refusal"]) => Json(json!({
+            "attemptId": attempt,
+            "turnId": turn,
+            "message": PREPARATION_FAILURE,
+        }))
+        .into_response(),
+        (_, ["runs", _, "wait"]) => {
+            Json(json!({ "StatusCode": 70, "PhysicalFinalized": true })).into_response()
+        }
+        _ => serve_native_node(State(state), request).await,
+    }
+}
+
+#[tokio::test]
+async fn a_first_start_refused_during_preparation_says_why_and_is_not_repeated() {
+    let mut chat = NativeChat::send(
+        |node| {
+            Router::new()
+                .fallback(any(serve_failed_preparation))
+                .with_state(node)
+        },
+        "Never delivered",
+    )
+    .await;
+    chat.fixture.start().await;
+    let heartbeats = chat.node.beat(chat.fixture.url.clone());
+    let run = chat.fixture.chat_run(&chat.id).await;
+    let failed = reach(&chat.fixture, &run, Duration::from_secs(40), finished).await;
+
+    assert_eq!(failed["status"], RunStatus::Failed, "{failed}");
+    assert!(failed["sessionId"].is_null(), "{failed}");
+    // The conversation shows this error; a diagnostic stays in the run log.
+    let shown = format!(
+        "Native controller stopped before the agent received your message: {PREPARATION_FAILURE} Your message and workspace were preserved."
+    );
+    assert_eq!(text(&failed, "error"), shown);
+    let events = chat.fixture.events(&run, 500).await;
+    let errors = events.iter().filter(|event| event["type"] == "error");
+    assert_eq!(
+        errors.map(|event| text(event, "text")).collect::<Vec<_>>(),
+        [shown]
+    );
+    let expected =
+        format!("Provider turn did not start (HTTP 409 Conflict). {PREPARATION_FAILURE}");
+    assert!(
+        events.iter().any(|event| {
+            event["type"] == "diagnostic" && text(event, "text").trim_end() == expected
+        }),
+        "{events:?}"
+    );
+
+    // The proof that nothing was sent does not say that a retry would help.
+    assert_eq!(chat.node.replacements.lock().await.len(), 1);
+    assert!(chat.jobs.turns.lock().await.is_empty());
+    chat.stop(heartbeats).await;
+}
+
 #[tokio::test]
 async fn a_scheduled_continuation_recovers_from_a_lost_start_long_before_the_cutoff() {
-    let (mut fixture, jobs, local) = jobs_fixture(None).await;
-    let node = NativeNode::enroll(&fixture, jobs.clone()).await;
-    let execution = Router::new()
-        .fallback(any(serve_native_node))
-        .with_state(node.clone());
-    let app = Router::new().nest(&format!("/internal/execution/{}", node.id), execution);
-    let (transport, server) = common::serve_locally(app).await;
-    common::reconfigure(&mut fixture.service, |config| config.public_url = transport).await;
-    let service = fixture.service.clone();
-    let agent = json!({
-        "name": "Native",
-        "access": { "backend": "native", "nodes": [node.id] },
-    });
-    let agent = service.agent_fixture(agent, None).await.unwrap();
-    tokio::fs::write(jobs.root.join("fail-wakeup-startup"), "")
+    let mut chat = NativeChat::send(
+        |node| {
+            Router::new()
+                .fallback(any(serve_native_node))
+                .with_state(node)
+        },
+        "Measure, then continue",
+    )
+    .await;
+    tokio::fs::write(chat.jobs.root.join("fail-wakeup-startup"), "")
         .await
         .unwrap();
-
-    let chat = cairn_installation::native::policy::CALLER
-        .scope(Some(OWNER.into()), async {
-            let chat = service
-                .chat_create(json!({ "agentId": agent["id"] }))
-                .await
-                .unwrap();
-            let chat = text(&chat, "id").to_owned();
-            service
-                .chat_send(&chat, message("Measure, then continue"))
-                .await
-                .unwrap();
-            chat
-        })
-        .await;
-    drop(service);
-    fixture.start().await;
-    let heartbeats = node.beat(fixture.url.clone());
-    let run = fixture.chat_run(&chat).await;
+    chat.fixture.start().await;
+    let heartbeats = chat.node.beat(chat.fixture.url.clone());
+    let NativeChat {
+        fixture,
+        jobs,
+        node,
+        id,
+        ..
+    } = &chat;
+    let run = fixture.chat_run(id).await;
     let ready = Duration::from_secs(20);
-    reach(&fixture, &run, ready, |run| run["sessionId"].is_string()).await;
+    reach(fixture, &run, ready, |run| run["sessionId"].is_string()).await;
     let plan = jobs.turns.lock().await[0].0.clone();
     assert_eq!(plan["backend"], "native");
     let arguments = json!({ "name": "measurement", "command": "sleep 2" });
@@ -314,7 +439,7 @@ async fn a_scheduled_continuation_recovers_from_a_lost_start_long_before_the_cut
         .await
         .unwrap();
 
-    let retry = reach(&fixture, &run, ready, |run| run["retry"]["attempt"] == 1).await;
+    let retry = reach(fixture, &run, ready, |run| run["retry"]["attempt"] == 1).await;
     assert_eq!(retry["retry"]["cause"]["message"], STARTUP_TIMEOUT);
     eventually(
         Duration::from_secs(30),
@@ -338,7 +463,7 @@ async fn a_scheduled_continuation_recovers_from_a_lost_start_long_before_the_cut
         async || (node.replacements.lock().await.len() > 1).then_some(()),
     )
     .await;
-    let recovered = reach(&fixture, &run, ready, finished).await;
+    let recovered = reach(fixture, &run, ready, finished).await;
     assert_eq!(recovered["status"], RunStatus::Succeeded, "{recovered}");
     assert_eq!(recovered["summary"], "Background completion observed");
     let events = Value::from(fixture.events(&run, 500).await).to_string();
@@ -357,15 +482,5 @@ async fn a_scheduled_continuation_recovers_from_a_lost_start_long_before_the_cut
     assert_eq!(replacements[1]["chat"]["reconcileNativeInput"], true);
     drop(replacements);
 
-    // The manager refuses connections while it exits, so the node leaves first.
-    heartbeats.abort();
-    if let Err(error) = heartbeats.await {
-        assert!(
-            error.is_cancelled(),
-            "the manager refused the node: {error}"
-        );
-    }
-    fixture.stop(false).await;
-    server.abort();
-    local.abort();
+    chat.stop(heartbeats).await;
 }

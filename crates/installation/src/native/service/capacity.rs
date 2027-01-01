@@ -1389,7 +1389,14 @@ impl Controller {
                 None
             };
             if sealed_unstarted || (start.is_some() && self.was_never_registered(id)) {
-                let _ = self.record_native_no_start(id, turn).await;
+                // The stop can precede the retirement of a failed environment.
+                let _ = match &control {
+                    Some(control) => {
+                        let reason = control.no_start_reason(None).await;
+                        self.record_native_refusal(id, turn, &reason, false).await
+                    }
+                    None => self.record_native_no_start(id, turn).await,
+                };
             }
         }
         if !self.stop.is_cancelled() {

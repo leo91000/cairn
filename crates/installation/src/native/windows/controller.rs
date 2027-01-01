@@ -367,7 +367,8 @@ impl Controller {
             && let Some(turn) = plan["turnId"].as_str()
             && control.seal_native_admission(Some(turn)).await
         {
-            let _ = self.record_no_start(id, turn).await;
+            let reason = control.no_start_reason(failure).await;
+            let _ = self.record_refusal(id, turn, &reason).await;
         }
         let message = failure.map_or_else(
             || "Execution environment stopped.".to_owned(),
@@ -378,6 +379,12 @@ impl Controller {
 
     /// Durable proof that a turn never reached the agent.
     pub async fn record_no_start(&self, id: &str, turn: &str) -> Result<()> {
+        use crate::background_jobs::controller::NATIVE_NO_START;
+
+        self.record_refusal(id, turn, NATIVE_NO_START).await
+    }
+
+    async fn record_refusal(&self, id: &str, turn: &str, reason: &str) -> Result<()> {
         use crate::background_jobs::controller::{
             NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,
         };
@@ -387,7 +394,7 @@ impl Controller {
             &self.file(id, NATIVE_RECOVERY_REFUSAL_FILE),
             id,
             turn,
-            "The native continuation stopped before sending input to the agent.",
+            reason,
             false,
         )
         .await
@@ -479,7 +486,14 @@ impl Controller {
         if let Some(turn) = turn
             && unstarted
         {
-            let _ = self.record_no_start(id, turn).await;
+            // The stop can precede the retirement of a failed environment.
+            let _ = match &control {
+                Some(control) => {
+                    let reason = control.no_start_reason(None).await;
+                    self.record_refusal(id, turn, &reason).await
+                }
+                None => self.record_no_start(id, turn).await,
+            };
         }
         if !self.stop.is_cancelled() {
             let path = self.file(id, UNSTARTED_TURN_FILE);

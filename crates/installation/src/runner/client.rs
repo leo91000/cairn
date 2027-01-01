@@ -320,34 +320,37 @@ impl Controller {
                     .ok_or_else(|| Error::bad("Invalid turn start cursor."))
             }
             status => {
-                if matches!(
+                let refused = matches!(
                     status,
                     StatusCode::CONFLICT | StatusCode::INSUFFICIENT_STORAGE
-                ) {
-                    let body = match bounded_body(response, ERROR_BODY_LIMIT).await {
-                        Ok(body) => body,
-                        Err(error) if error.is_internal() => {
-                            return Ok(TurnStart::Interrupted(
-                                "Provider turn refusal was interrupted.",
-                            ));
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    let error: Value = serde_json::from_slice(&body).unwrap_or_default();
-                    if status == StatusCode::INSUFFICIENT_STORAGE
-                        && error["code"] == super::VM_DISK_REFUSED
-                    {
-                        return Ok(TurnStart::VmDiskRefused);
+                );
+                let body = match bounded_body(response, ERROR_BODY_LIMIT).await {
+                    Ok(body) => body,
+                    Err(error) if refused && error.is_internal() => {
+                        return Ok(TurnStart::Interrupted(
+                            "Provider turn refusal was interrupted.",
+                        ));
                     }
-                    if status == StatusCode::CONFLICT
-                        && error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED
-                    {
-                        return Ok(TurnStart::NotAdmitted);
-                    }
+                    Err(error) if refused => return Err(error),
+                    Err(_) => Vec::new(),
+                };
+                let error: Value = serde_json::from_slice(&body).unwrap_or_default();
+                if status == StatusCode::INSUFFICIENT_STORAGE
+                    && error["code"] == super::VM_DISK_REFUSED
+                {
+                    return Ok(TurnStart::VmDiskRefused);
                 }
-                Err(Error::unavailable(format!(
-                    "Provider turn did not start (HTTP {status})."
-                )))
+                if status == StatusCode::CONFLICT && error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED
+                {
+                    return Ok(TurnStart::NotAdmitted);
+                }
+
+                // The attempt's own log is only relayed once its turn starts, so
+                // this answer is the one place that says why it never did.
+                let reason = error["error"].as_str().unwrap_or_default();
+                let message = format!("Provider turn did not start (HTTP {status}). {reason}");
+                let message = run_output::redact(&message, std::slice::from_ref(&self.token));
+                Err(Error::unavailable(message.trim_end()))
             }
         }
     }
@@ -2088,6 +2091,54 @@ mod physical_result_tests {
             STOPPED
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_turn_start_reports_the_controller_reason_without_its_credential() {
+        use axum::{Router, routing::get};
+
+        for (status, body, expected) in [
+            (
+                StatusCode::CONFLICT,
+                r#"{"code":"native_recovery_admission_refused","error":"Native workload startup was not confirmed."}"#,
+                "Provider turn did not start (HTTP 409 Conflict). Native workload startup was not confirmed.",
+            ),
+            (
+                StatusCode::REQUEST_TIMEOUT,
+                r#"{"error":"Execution environment did not connect."}"#,
+                "Provider turn did not start (HTTP 408 Request Timeout). Execution environment did not connect.",
+            ),
+            (
+                StatusCode::CONFLICT,
+                r#"{"error":"Refused fixture."}"#,
+                "Provider turn did not start (HTTP 409 Conflict). Refused [redacted].",
+            ),
+            (
+                StatusCode::CONFLICT,
+                "",
+                "Provider turn did not start (HTTP 409 Conflict).",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "<html>proxy</html>",
+                "Provider turn did not start (HTTP 500 Internal Server Error).",
+            ),
+        ] {
+            let app = Router::new().route(
+                "/runs/{attempt}/turn/{turn}/start",
+                get(move || async move { (status, body) }),
+            );
+            let (controller, server) =
+                serve_controller(app, &format!("/runs/{}", crate::config::id())).await;
+            assert_eq!(controller.token, "fixture");
+            let error = controller
+                .observe_turn_within(&crate::config::id(), None)
+                .await
+                .unwrap_err();
+            server.abort();
+            assert!(error.is_unavailable(), "{error:?}");
+            assert_eq!(error.message, expected);
+        }
     }
 
     #[tokio::test]

@@ -1566,6 +1566,17 @@ impl Execution<'_> {
             return Err(Error::unavailable(saved.last_error().to_owned()));
         }
         let interrupted = exit.code == Some(crate::runner::CONTROLLER_INTERRUPTED);
+        let controller_failed = exit.code == Some(crate::runner::CONTROLLER_FAILED);
+        if managed
+            && stopped_by_controller
+            && (interrupted || controller_failed)
+            && let Some(reason) = self.unsent_message_reason(&saved).await
+        {
+            return Err(Error::unavailable(format!(
+                "{} stopped before the agent received your message: {reason} Your message and workspace were preserved.",
+                controller_name(self.run),
+            )));
+        }
         if managed && stopped_by_controller && interrupted && !saved.provider_failed() {
             if saved.start_rejected == Some(true) {
                 return Err(Error::unavailable(format!(
@@ -1589,7 +1600,6 @@ impl Execution<'_> {
 
         // Remote nodes retry unavailable attempts without a cap; bound this
         // possibly deterministic failure here instead.
-        let controller_failed = exit.code == Some(crate::runner::CONTROLLER_FAILED);
         let may_retry = saved.controller_recoveries() < super::execution::MAX_CONTROLLER_RECOVERIES;
         if managed && stopped_by_controller && controller_failed && may_retry {
             return Err(Error::unavailable(format!(
@@ -1667,6 +1677,19 @@ impl Execution<'_> {
             return Ok(Attempt::Held(exit.native));
         }
         Ok(Attempt::Finished)
+    }
+
+    /// What the controller says prevented a first message from reaching the agent.
+    /// A relay lost before the controller's verdict keeps its own retry instead.
+    async fn unsent_message_reason(&self, saved: &RunCheckpoint) -> Option<String> {
+        saved.terminal_code()?;
+        saved.initial_native_input()?;
+        let refusal = tokio::select! {
+            () = self.cancel.cancelled() => None,
+            () = self.s.shutdown.cancelled() => None,
+            refusal = super::held::read_native_recovery_refusal(self.s, saved) => refusal,
+        }?;
+        crate::background_jobs::controller::shown_no_start_reason(&refusal.message)
     }
 
     /// Select retirement, or leave the environment available for its continuation.

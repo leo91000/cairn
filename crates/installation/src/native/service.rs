@@ -1219,7 +1219,8 @@ impl Controller {
             && let Some(turn) = plan["turnId"].as_str()
             && control.seal_native_admission(Some(turn)).await
         {
-            let _ = self.record_native_no_start(id, turn).await;
+            let reason = control.no_start_reason(failure).await;
+            let _ = self.record_native_refusal(id, turn, &reason, false).await;
         }
         let message = failure.map_or_else(
             || "Execution environment stopped.".to_owned(),
@@ -1232,7 +1233,7 @@ impl Controller {
         self.record_native_refusal(
             id,
             turn,
-            "The native continuation stopped before sending input to the agent.",
+            crate::background_jobs::controller::NATIVE_NO_START,
             false,
         )
         .await

@@ -22,6 +22,9 @@ pub(crate) const UNSTARTED_TURN_FILE: &str = "unstarted-turn";
 pub(crate) const STOPPED_TURN_RECEIPT_FILE: &str = "stopped-turn-receipt";
 pub(crate) const NATIVE_RECOVERY_REFUSAL_FILE: &str = "native-recovery-refusal";
 
+pub(crate) const NATIVE_NO_START: &str =
+    "The native continuation stopped before sending input to the agent.";
+
 pub(crate) fn turn_receipt_unavailable(message: impl Into<String>) -> Error {
     Error::coded(503, TURN_RECEIPT_TERMINAL, message)
 }
@@ -89,6 +92,24 @@ async fn read_stop_record(path: &Path, limit: usize) -> Option<Vec<u8>> {
         return None;
     }
     crate::process::read_bounded(file, limit).await.ok()
+}
+
+/// The manager reads a refusal through a 4 KiB limit, and JSON can escape one
+/// character into six bytes. A longer reason would hide the proof it describes.
+const MAX_NO_START_REASON_CHARS: usize = 512;
+
+/// The cause a refusal gives, as a sentence a conversation can show. A node that
+/// knows nothing more than the refusal itself gives none.
+pub(crate) fn shown_no_start_reason(message: &str) -> Option<String> {
+    let message = message.trim();
+    if message.is_empty() || message == NATIVE_NO_START {
+        return None;
+    }
+    let mut reason = crate::run_output::redact(message, &[]);
+    if !reason.ends_with(['.', '!', '?']) {
+        reason.push('.');
+    }
+    Some(reason)
 }
 
 const MAX_NATIVE_REFUSALS: usize = 4096;
@@ -441,6 +462,25 @@ impl Control {
 
     pub async fn canonical_plan(&self, plan: serde_json::Value) {
         self.state.lock().await.canonical_plan = Some(plan);
+    }
+
+    /// Why the environment ended before its turn reached the agent: the error its
+    /// own connection recorded, or else what stopped its preparation. Closing a
+    /// failed connection can itself fail, which must not replace the first error.
+    pub(crate) async fn no_start_reason(&self, failure: Option<&Error>) -> String {
+        let state = self.state.lock().await;
+        let Some(error) = state.failure.as_ref().or(failure) else {
+            return NATIVE_NO_START.into();
+        };
+        let detail = crate::nodes::disk_capacity::preparation_detail(
+            &error.message,
+            error.disk_shortfall_bytes,
+        );
+        // Redact first, so the cut cannot expose part of a secret.
+        crate::run_output::redact(&detail, &[])
+            .chars()
+            .take(MAX_NO_START_REASON_CHARS)
+            .collect()
     }
 
     pub(crate) async fn seal_native_admission(&self, expected: Option<&str>) -> bool {
