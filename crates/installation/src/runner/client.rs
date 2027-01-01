@@ -29,8 +29,8 @@ const LOCAL_OUTPUT_FAILURE: &str = "Local output forwarding failed.";
 const OUTPUT_INTERRUPTED_EVENT: &[u8] = b"\n{\"type\":\"runner.output_interrupted\"}\n";
 const NATIVE_PREPARATION_LIMIT: Duration = Duration::from_secs(480);
 
-/// How long a recovered start can show no advance. An ordinary start never gets more
-/// than this in total, so only one that stopped moving reaches it.
+/// How long a recovered start can show no advance. The whole preparation of an
+/// ordinary start never gets more than this.
 const RECOVERY_IDLE_LIMIT: Duration = NATIVE_PREPARATION_LIMIT;
 const TURN_START_DEADLINE: &str = "Provider turn did not start before the preparation deadline.";
 const TURN_START_IDLE: &str = "Provider turn start stopped making progress.";

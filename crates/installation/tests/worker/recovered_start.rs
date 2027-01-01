@@ -10,8 +10,9 @@ struct NativeNode {
     id: String,
     token: String,
     jobs: Arc<JobsController>,
-    /// The plan of the replacement, whose environment leaves before its turn starts.
-    replacement: tokio::sync::Mutex<Option<Value>>,
+    /// The plans started after the first environment. The environment of the first
+    /// one leaves before its turn starts.
+    replacements: tokio::sync::Mutex<Vec<Value>>,
     start_polls: AtomicUsize,
 }
 
@@ -21,7 +22,7 @@ impl NativeNode {
             id: id(),
             token: "n".repeat(43),
             jobs,
-            replacement: tokio::sync::Mutex::new(None),
+            replacements: tokio::sync::Mutex::new(Vec::new()),
             start_polls: AtomicUsize::new(0),
         };
         let store = &fixture.service.store;
@@ -130,6 +131,45 @@ impl NativeNode {
         })
     }
 
+    async fn start(&self, attempt: &str, request: Request) -> Response {
+        if self.jobs.turns.lock().await.is_empty() {
+            return serve_jobs_controller(State(self.jobs.clone()), request).await;
+        }
+        let plans = self.jobs.legacy.data.join("runner-plans");
+        let plan = tokio::fs::read(plans.join(format!("{attempt}.json")))
+            .await
+            .unwrap();
+        let plan: Value = serde_json::from_slice(&plan).unwrap();
+        let mut replacements = self.replacements.lock().await;
+        replacements.push(plan.clone());
+        if replacements.len() > 1 {
+            self.jobs.start(plan).await;
+        }
+        Json(json!({})).into_response()
+    }
+
+    /// An environment ends with its last turn, or once the manager closes it.
+    async fn finished(&self, attempt: &str) {
+        loop {
+            let closed =
+                self.jobs.closed.load(Ordering::SeqCst) || self.jobs.deleted.load(Ordering::SeqCst);
+            let running =
+                self.jobs
+                    .turns
+                    .lock()
+                    .await
+                    .iter()
+                    .enumerate()
+                    .any(|(index, (plan, _, done))| {
+                        plan["id"] == attempt && if index < 2 { !closed } else { !done }
+                    });
+            if !running {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    }
+
     /// Calls a workspace tool through the channel a node gives its agents.
     async fn call(&self, manager: &str, plan: &Value, name: &str, arguments: Value) -> Value {
         let token = text(&plan["mcpEnv"], "CAIRN_MCP_RUN_TOKEN");
@@ -187,34 +227,23 @@ async fn serve_native_node(State(state): State<Arc<NativeNode>>, request: Reques
     }
 
     let attempt = path.split('/').nth(2).unwrap_or_default().to_owned();
-    let first = match state.jobs.turns.lock().await.first() {
-        Some((plan, _, _)) => plan["id"] == attempt.as_str(),
-        None => true,
-    };
-    if first || !path.starts_with("/runs/") {
-        if path.ends_with("/wait") {
-            while !state.jobs.closed.load(Ordering::SeqCst)
-                && !state.jobs.deleted.load(Ordering::SeqCst)
-            {
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-            return Json(json!({ "StatusCode": 0 })).into_response();
-        }
-        return serve_jobs_controller(State(state.jobs.clone()), request).await;
-    }
-
     if request.method() == "POST" && path == format!("/runs/{attempt}") {
-        assert!(state.jobs.deleted.load(Ordering::SeqCst));
-        let plan = state.jobs.legacy.data.join("runner-plans");
-        let plan = tokio::fs::read(plan.join(format!("{attempt}.json")))
-            .await
-            .unwrap();
-        let plan = serde_json::from_slice(&plan).unwrap();
-        let earlier = state.replacement.lock().await.replace(plan);
-        assert!(earlier.is_none(), "the uncertain delivery was replayed");
-        return Json(json!({})).into_response();
+        return state.start(&attempt, request).await;
     }
-    if path.contains("/turn/") {
+    let gone = state
+        .replacements
+        .lock()
+        .await
+        .first()
+        .is_some_and(|plan| plan["id"] == attempt.as_str());
+    if path.ends_with("/wait") {
+        if gone {
+            return Json(json!({ "StatusCode": 143, "PhysicalFinalized": true })).into_response();
+        }
+        state.finished(&attempt).await;
+        return Json(json!({ "StatusCode": 0 })).into_response();
+    }
+    if gone && path.contains("/turn/") {
         if path.ends_with("/start") {
             state.start_polls.fetch_add(1, Ordering::SeqCst);
         }
@@ -228,17 +257,11 @@ async fn serve_native_node(State(state): State<Arc<NativeNode>>, request: Reques
         )
             .into_response();
     }
-    if path.ends_with("/wait") {
-        return Json(json!({ "StatusCode": 143, "PhysicalFinalized": true })).into_response();
-    }
-    if path.ends_with("/lease") || request.method() == "DELETE" {
-        return Json(json!({})).into_response();
-    }
-    StatusCode::NOT_FOUND.into_response()
+    serve_jobs_controller(State(state.jobs.clone()), request).await
 }
 
 #[tokio::test]
-async fn a_scheduled_continuation_reports_its_lost_start_long_before_the_cutoff() {
+async fn a_scheduled_continuation_recovers_from_a_lost_start_long_before_the_cutoff() {
     let (mut fixture, jobs, local) = jobs_fixture(None).await;
     let node = NativeNode::enroll(&fixture, jobs.clone()).await;
     let execution = Router::new()
@@ -307,23 +330,32 @@ async fn a_scheduled_continuation_reports_its_lost_start_long_before_the_cutoff(
         "the environment had to last long enough to show an early end"
     );
 
-    // `until` allows 60 seconds, twice the grace for a late stop receipt.
-    let failed = fixture.until(&run, finished).await;
-    assert_eq!(failed["status"], RunStatus::Failed, "{failed}");
-    let error = text(&failed, "error");
-    assert!(
-        error.contains("may already have reached the agent"),
-        "{error}"
-    );
-    assert_eq!(failed["resumeAvailable"], false);
+    // The start is uncertain, so the next environment reads the saved session
+    // before it sends anything. The allowance is twice the grace of the relay.
+    eventually(
+        Duration::from_secs(60),
+        Duration::from_millis(50),
+        async || (node.replacements.lock().await.len() > 1).then_some(()),
+    )
+    .await;
+    let recovered = reach(&fixture, &run, ready, finished).await;
+    assert_eq!(recovered["status"], RunStatus::Succeeded, "{recovered}");
+    assert_eq!(recovered["summary"], "Background completion observed");
     let events = Value::from(fixture.events(&run, 500).await).to_string();
     assert!(
         events.contains("The execution environment stopped before the provider turn started."),
         "{events}"
     );
-    let replacement = node.replacement.lock().await.clone().unwrap();
-    assert!(replacement["nativeRecoveryBeforeBootMs"].is_u64());
-    assert_eq!(jobs.turns.lock().await.len(), 2);
+
+    let replacements = node.replacements.lock().await;
+    assert_eq!(replacements.len(), 2);
+    assert_eq!(jobs.turns.lock().await.len(), 3);
+    for plan in replacements.iter() {
+        assert!(plan["nativeRecoveryBeforeBootMs"].is_u64());
+    }
+    assert!(replacements[0]["chat"]["reconcileNativeInput"].is_null());
+    assert_eq!(replacements[1]["chat"]["reconcileNativeInput"], true);
+    drop(replacements);
 
     fixture.stop(false).await;
     heartbeats.abort();

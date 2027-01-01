@@ -107,11 +107,14 @@ cutoffs, execution limits, cancellation and lease fencing remain in force.
 
 A recovered continuation keeps the cutoff of the environment it replaces, which
 can be hours away. This leaves room for a long storage wait or a slow workspace
-preparation. The client stops watching earlier when the start can no longer
-happen: after 30 seconds if the controller has neither the environment nor a
-receipt for the turn, or after eight minutes without an answer from a connected
-environment or an advance in preparation. The delivery then follows the same
-rules as one that reaches its cutoff, and the input is not replayed.
+preparation. The client stops watching earlier when nothing shows that the start
+can still happen: after 30 seconds if the controller has neither the environment
+nor a receipt for the turn, or after eight minutes without an advance in
+preparation or an answer from a connected environment. Windows nodes report no
+advance, so their preparation has eight minutes in total. The delivery stays
+uncertain. Before the cutoff, a scheduled Codex wakeup goes through the same
+check as [a lost answer](#dispatched-native-continuations); other continuations
+ask for a new message.
 
 For the first native message the manager records both the message ID and
 the controller turn ID. It asks the controller to seal that turn when fencing
