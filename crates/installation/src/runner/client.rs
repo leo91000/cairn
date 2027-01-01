@@ -29,8 +29,19 @@ const LOCAL_OUTPUT_FAILURE: &str = "Local output forwarding failed.";
 const OUTPUT_INTERRUPTED_EVENT: &[u8] = b"\n{\"type\":\"runner.output_interrupted\"}\n";
 const NATIVE_PREPARATION_LIMIT: Duration = Duration::from_secs(480);
 
+/// How long a recovered start can show no advance. The whole preparation of an
+/// ordinary start never gets more than this.
+const RECOVERY_IDLE_LIMIT: Duration = NATIVE_PREPARATION_LIMIT;
+const TURN_START_DEADLINE: &str = "Provider turn did not start before the preparation deadline.";
+const TURN_START_IDLE: &str = "Provider turn start stopped making progress.";
+
+const TURN_ENVIRONMENT_GONE: &str =
+    "The execution environment stopped before the provider turn started.";
+
 enum TurnStart {
     Pending(Option<(u64, bool)>),
+    /// The controller has neither an environment nor a receipt for this turn.
+    EnvironmentGone,
     ProviderPending(Duration),
     Started(u64, Option<Duration>),
     Interrupted(&'static str),
@@ -263,15 +274,22 @@ impl Controller {
             ));
         };
         match response.status() {
-            StatusCode::SERVICE_UNAVAILABLE | StatusCode::ACCEPTED => {
-                let pending = if response.status() == StatusCode::ACCEPTED {
-                    bounded_body(response, 1024)
-                        .await
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            StatusCode::SERVICE_UNAVAILABLE => {
+                let body = bounded_body(response, ERROR_BODY_LIMIT)
+                    .await
+                    .unwrap_or_default();
+                let error: Value = serde_json::from_slice(&body).unwrap_or_default();
+                Ok(if error["code"] == TURN_RECEIPT_TERMINAL {
+                    TurnStart::EnvironmentGone
                 } else {
-                    None
-                };
+                    TurnStart::Pending(None)
+                })
+            }
+            StatusCode::ACCEPTED => {
+                let pending = bounded_body(response, 1024)
+                    .await
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
                 if let Some(age) = pending
                     .as_ref()
                     .and_then(|value| value["nativeProviderElapsedMs"].as_u64())
@@ -335,8 +353,6 @@ impl Controller {
     }
 
     async fn observe_turn(&self, turn: &str) -> Result<i32> {
-        uuid(turn)?;
-        let mut start_url = format!("{}/turn/{turn}/start", self.url);
         let fixed = std::env::var(NATIVE_START_OBSERVE_UNTIL_ENV)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
@@ -348,25 +364,47 @@ impl Controller {
                         as u64,
                 )
             });
+        self.observe_turn_within(turn, fixed).await
+    }
+
+    /// `fixed` is the time left before the original cutoff of a recovered continuation.
+    async fn observe_turn_within(&self, turn: &str, fixed: Option<Duration>) -> Result<i32> {
+        uuid(turn)?;
+        let mut start_url = format!("{}/turn/{turn}/start", self.url);
         let started = Instant::now();
         let limit = started + fixed.unwrap_or(NATIVE_PREPARATION_LIMIT);
         let mut deadline = started + fixed.unwrap_or(TURN_START_TIMEOUT);
         let mut previous = None;
         let mut provider = false;
         let mut interrupted = None;
-        let timeout =
-            || Error::unavailable("Provider turn did not start before the preparation deadline.");
+        // The cutoff of a recovery is the end of its original environment, often
+        // hours away. It allows a long storage wait or a slow preparation, but it
+        // must not keep watching a start that can no longer happen.
+        let mut idle_until = fixed.map(|_| started + RECOVERY_IDLE_LIMIT);
+        let mut gone_until: Option<Instant> = None;
         let offset = loop {
-            if Instant::now() >= deadline {
-                return Err(timeout());
+            let limits = [
+                (deadline, TURN_START_DEADLINE),
+                (idle_until.unwrap_or(deadline), TURN_START_IDLE),
+                (gone_until.unwrap_or(deadline), TURN_ENVIRONMENT_GONE),
+            ];
+            let (until, reason) = limits
+                .into_iter()
+                .min_by_key(|(until, _)| *until)
+                .unwrap_or(limits[0]);
+            if Instant::now() >= until {
+                return Err(Error::unavailable(reason));
             }
-            let poll = tokio::time::timeout_at(deadline, self.poll_turn_start(&start_url))
+            let poll = tokio::time::timeout_at(until, self.poll_turn_start(&start_url))
                 .await
-                .map_err(|_| timeout())??;
+                .map_err(|_| Error::unavailable(reason))??;
+            if !matches!(poll, TurnStart::EnvironmentGone | TurnStart::Interrupted(_)) {
+                gone_until = None;
+            }
             match poll {
                 TurnStart::Started(offset, age) => {
                     if fixed.is_none() && age.is_some_and(|age| age > TURN_START_TIMEOUT) {
-                        return Err(timeout());
+                        return Err(Error::unavailable(TURN_START_DEADLINE));
                     }
                     break Some(offset);
                 }
@@ -377,6 +415,9 @@ impl Controller {
                     }
                 }
                 TurnStart::ProviderPending(age) => {
+                    // The environment is connected. The controller itself bounds
+                    // this stage, which includes waiting for usable storage.
+                    idle_until = fixed.map(|_| Instant::now() + RECOVERY_IDLE_LIMIT);
                     if fixed.is_none() {
                         // Allow the controller to finish publishing a timely
                         // cursor after log contention. The event's own age is
@@ -412,28 +453,43 @@ impl Controller {
                     return Ok(CONTROLLER_INTERRUPTED);
                 }
                 TurnStart::NotAdmitted => break None,
+                TurnStart::EnvironmentGone => {
+                    interrupted = None;
+                    // A stop can publish its receipt just after the environment
+                    // leaves. An ordinary start already has a short deadline.
+                    if fixed.is_some() {
+                        gone_until.get_or_insert(Instant::now() + TURN_RECONNECT_GRACE);
+                    }
+                }
                 TurnStart::Pending(progress) => {
                     interrupted = None;
                     // Establish a baseline first. A static receipt (or an older
                     // controller) keeps the original timer. A recovery cutoff
                     // can never move, even when preparation is progressing.
                     if let Some((value, pressure)) = progress
-                        && fixed.is_none()
                         && !provider
                     {
-                        // Pressure alone buys one fixed grace, never a rolling lease.
-                        if pressure {
-                            deadline = deadline.max(started + Duration::from_secs(300));
-                        }
-                        if previous.is_some_and(|last| value > last) {
-                            deadline = deadline.max(limit.min(Instant::now() + TURN_START_TIMEOUT));
-                        }
+                        let advanced = previous.is_some_and(|last| value > last);
                         previous = Some(previous.unwrap_or(0).max(value));
+                        if fixed.is_some() {
+                            if advanced {
+                                idle_until = Some(Instant::now() + RECOVERY_IDLE_LIMIT);
+                            }
+                        } else {
+                            // Pressure alone buys one fixed grace, never a rolling lease.
+                            if pressure {
+                                deadline = deadline.max(started + Duration::from_secs(300));
+                            }
+                            if advanced {
+                                deadline =
+                                    deadline.max(limit.min(Instant::now() + TURN_START_TIMEOUT));
+                            }
+                        }
                     }
                 }
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let pace = if provider {
+            let pace = if provider && gone_until.is_none() {
                 Duration::from_millis(50)
             } else {
                 Duration::from_millis(250)
@@ -2114,6 +2170,158 @@ mod physical_result_tests {
             } else {
                 assert!(result.unwrap_err().message.contains("preparation deadline"));
             }
+        }
+    }
+
+    /// What a controller answers about a recovered start, 20 seconds apart.
+    #[derive(Clone, Copy, Debug)]
+    enum RecoveryPoll {
+        /// Work completed so far.
+        Preparing(u64),
+        /// The environment is connected and waits for storage.
+        Connected,
+        Unavailable,
+        Gone,
+        Started,
+    }
+
+    type Script = fn(u64) -> RecoveryPoll;
+
+    async fn observe_recovery(
+        cutoff: Duration,
+        poll: impl Fn(u64) -> RecoveryPoll + Clone + Send + Sync + 'static,
+    ) -> (Result<i32>, Duration) {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        let (attempt, turn) = (crate::config::id(), crate::config::id());
+        let receipt = json!({
+            "attemptId": attempt,
+            "generation": "fixture",
+            "turnId": turn,
+            "code": 0,
+            "logStart": 0,
+            "logEnd": 0,
+        });
+        let polls = Arc::new(AtomicU64::new(0));
+        let app = Router::new()
+            .route(
+                "/runs/{attempt}/turn/{turn}/start",
+                get(move || {
+                    let index = polls.fetch_add(1, Ordering::Relaxed);
+                    let answer = poll(index);
+                    async move {
+                        // One real controller long poll, accelerated on this test runtime.
+                        tokio::time::pause();
+                        tokio::time::advance(Duration::from_secs(20)).await;
+                        tokio::time::resume();
+                        let pending =
+                            |body: Value| (StatusCode::ACCEPTED, Json(body)).into_response();
+                        match answer {
+                            RecoveryPoll::Preparing(progress) => pending(json!({
+                                "pending": true,
+                                "nativePreparationProgress": progress,
+                                "nativePreparationPressure": true,
+                            })),
+                            RecoveryPoll::Connected => pending(json!({
+                                "pending": true,
+                                "nativeProviderElapsedMs": (index + 1) * 20_000,
+                            })),
+                            RecoveryPoll::Unavailable => {
+                                StatusCode::SERVICE_UNAVAILABLE.into_response()
+                            }
+                            RecoveryPoll::Gone => {
+                                crate::background_jobs::controller::turn_receipt_unavailable(
+                                    "Execution environment is not active.",
+                                )
+                                .into_response()
+                            }
+                            RecoveryPoll::Started => Json(json!({ "offset": 0 })).into_response(),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/runs/{attempt}/turn/{turn}",
+                get(move || async move { Json(receipt) }),
+            )
+            .route(
+                "/runs/{attempt}/logs",
+                get(|| async {
+                    axum::body::Body::from_stream(futures_util::stream::pending::<
+                        std::io::Result<Vec<u8>>,
+                    >())
+                }),
+            );
+        let (controller, server) = serve_controller(app, &format!("/runs/{attempt}")).await;
+        let started = Instant::now();
+        let result = controller.observe_turn_within(&turn, Some(cutoff)).await;
+        server.abort();
+        (result, started.elapsed())
+    }
+
+    #[tokio::test]
+    async fn a_recovered_start_that_cannot_happen_ends_long_before_its_cutoff() {
+        use RecoveryPoll::{Connected, Gone, Preparing, Unavailable};
+
+        // The cutoff is the end of the original environment. The latest ends, in
+        // seconds, leave a loaded host time to answer.
+        let cutoff = Duration::from_secs(10 * 3600);
+        let cases: [(Script, &str, u64); 6] = [
+            (|_| Gone, TURN_ENVIRONMENT_GONE, 120),
+            (
+                |poll| if poll < 30 { Connected } else { Gone },
+                TURN_ENVIRONMENT_GONE,
+                720,
+            ),
+            // A lost node in between proves nothing about the environment.
+            (
+                |poll| if poll % 2 == 0 { Gone } else { Unavailable },
+                TURN_START_IDLE,
+                600,
+            ),
+            (|_| Preparing(7), TURN_START_IDLE, 600),
+            (|_| Unavailable, TURN_START_IDLE, 600),
+            (
+                |poll| Preparing(poll.min(30)),
+                TURN_START_IDLE,
+                30 * 20 + 600,
+            ),
+        ];
+        for (index, (script, reason, latest)) in cases.into_iter().enumerate() {
+            let (result, elapsed) = observe_recovery(cutoff, script).await;
+            assert_eq!(result.unwrap_err().message, reason, "case {index}");
+            assert!(elapsed.as_secs() <= latest, "case {index}: {elapsed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recovered_start_keeps_its_cutoff_while_it_can_still_happen() {
+        use RecoveryPoll::{Connected, Gone, Preparing, Started, Unavailable};
+
+        let scripts: [Script; 4] = [
+            // Twenty minutes of copying, then of waiting for storage.
+            |poll| if poll < 60 { Preparing(poll) } else { Started },
+            |poll| if poll < 60 { Connected } else { Started },
+            // One step that lasts seven minutes.
+            |poll| if poll < 21 { Preparing(7) } else { Started },
+            // A short outage, and a receipt published just after the environment left.
+            |poll| match poll {
+                0..10 => Unavailable,
+                10 => Gone,
+                _ => Started,
+            },
+        ];
+        for (index, script) in scripts.into_iter().enumerate() {
+            let (result, _) = observe_recovery(Duration::from_secs(3600), script).await;
+            assert_eq!(result.unwrap(), 0, "case {index}");
+        }
+
+        // Neither progress nor a storage wait can move the original cutoff.
+        for script in [Preparing as fn(u64) -> RecoveryPoll, |_| Connected] {
+            let (result, elapsed) = observe_recovery(Duration::from_secs(900), script).await;
+            assert_eq!(result.unwrap_err().message, TURN_START_DEADLINE);
+            assert!((900..=940).contains(&elapsed.as_secs()), "{elapsed:?}");
         }
     }
 

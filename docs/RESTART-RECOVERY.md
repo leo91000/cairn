@@ -105,6 +105,21 @@ to read a delayed cursor for an on-time start. A lost start response allows one 
 same cursor read without submitting the turn again. Explicit recovery
 cutoffs, execution limits, cancellation and lease fencing remain in force.
 
+A recovered continuation keeps the cutoff of the environment it replaces, which
+can be hours away. This leaves room for a long storage wait or a slow workspace
+preparation. The client stops watching earlier when nothing shows that the start
+can still happen: after 30 seconds if the controller has neither the environment
+nor a receipt for the turn, or after eight minutes without an advance in
+preparation or an answer from a connected environment. Windows nodes report no
+advance, so their preparation has eight minutes in total.
+
+The turn fails with its reason if stopping that environment proves that the input
+was never sent, or if the environment recorded its own exit code, such as a
+helper error. Otherwise the delivery stays uncertain. Before the cutoff, a
+scheduled Codex wakeup then goes through the same check as
+[a lost answer](#dispatched-native-continuations). Other continuations ask for a
+new message. The input is never replayed blindly.
+
 For the first native message the manager records both the message ID and
 the controller turn ID. It asks the controller to seal that turn when fencing
 the attempt. Only an authenticated refusal for the matching attempt and turn

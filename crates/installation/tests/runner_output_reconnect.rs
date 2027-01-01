@@ -191,3 +191,67 @@ async fn managed_disk_wait_needs_a_confirmed_turn_cursor() {
         assert_eq!(output.stdout, expected.as_bytes());
     }
 }
+
+/// A replacement keeps the cutoff of the environment it replaces, often hours away.
+/// Its relay must not keep asking a controller that no longer has the environment.
+#[tokio::test]
+async fn a_recovered_start_ends_when_its_environment_is_gone() {
+    use axum::http::StatusCode;
+
+    let attempt = cairn_installation::config::id();
+    let turn = cairn_installation::config::id();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = Router::new().fallback({
+        let requests = requests.clone();
+        let start = format!("/runs/{attempt}/turn/{turn}/start");
+        move |request: axum::extract::Request| async move {
+            let asked = request.uri().path() == start;
+            requests.lock().unwrap().push(request.method().to_string());
+            if !asked {
+                return Json(json!({})).into_response();
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({
+                    "error": "Execution environment is not active.",
+                    "code": "environment_turn_receipt_terminal",
+                })),
+            )
+                .into_response()
+        }
+    });
+    let (runner_url, server) = common::serve_locally(app).await;
+    let root = tempfile::tempdir().unwrap();
+    let cutoff = cairn_installation::config::now() + 10 * 3_600_000;
+    let started = std::time::Instant::now();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_cairn"))
+        .args(["runner-client", &attempt])
+        .env_clear()
+        .env("HOME", root.path())
+        .env("RUNNER_URL", runner_url)
+        .env("RUNNER_TOKEN", "synthetic-controller-credential")
+        .env("CAIRN_PROVIDER_TURN", &turn)
+        .env("CAIRN_NATIVE_START_OBSERVE_UNTIL_MS", cutoff.to_string())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(60), output)
+        .await
+        .expect("the relay still watches a start that cannot happen")
+        .unwrap();
+    server.abort();
+
+    // A stop can publish its receipt shortly after the environment leaves.
+    assert!(started.elapsed() >= Duration::from_secs(30));
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains("The execution environment stopped before the provider turn started."),
+        "{diagnostic}"
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests.iter().filter(|method| *method == "POST").count(),
+        1
+    );
+}
