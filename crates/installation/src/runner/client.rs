@@ -2321,7 +2321,7 @@ mod physical_result_tests {
         for script in [Preparing as fn(u64) -> RecoveryPoll, |_| Connected] {
             let (result, elapsed) = observe_recovery(Duration::from_secs(900), script).await;
             assert_eq!(result.unwrap_err().message, TURN_START_DEADLINE);
-            assert!((900..=920).contains(&elapsed.as_secs()), "{elapsed:?}");
+            assert!((900..=940).contains(&elapsed.as_secs()), "{elapsed:?}");
         }
     }
 

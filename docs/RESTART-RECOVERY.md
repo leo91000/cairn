@@ -111,10 +111,13 @@ preparation. The client stops watching earlier when nothing shows that the start
 can still happen: after 30 seconds if the controller has neither the environment
 nor a receipt for the turn, or after eight minutes without an advance in
 preparation or an answer from a connected environment. Windows nodes report no
-advance, so their preparation has eight minutes in total. The delivery stays
-uncertain. Before the cutoff, a scheduled Codex wakeup goes through the same
-check as [a lost answer](#dispatched-native-continuations); other continuations
-ask for a new message.
+advance, so their preparation has eight minutes in total.
+
+If that environment recorded its own exit code, such as a helper error, the turn
+fails with it. Otherwise the delivery stays uncertain. Before the cutoff, a
+scheduled Codex wakeup then goes through the same check as
+[a lost answer](#dispatched-native-continuations). Other continuations ask for a
+new message. The input is never replayed blindly.
 
 For the first native message the manager records both the message ID and
 the controller turn ID. It asks the controller to seal that turn when fencing
