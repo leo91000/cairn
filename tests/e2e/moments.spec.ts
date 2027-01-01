@@ -493,6 +493,8 @@ test.describe('Model comparison', () => {
     const message = page.getByRole('textbox', { name: 'Message', exact: true })
     await message.fill(task)
     const compare = page.getByRole('button', { name: 'Compare models' })
+    await expect(compare).toHaveText('')
+    await expect(compare.locator('.i-lucide-columns-2')).toBeVisible()
     const voice = await openDictation(page)
     await voice.getByRole('button', { name: 'Dictate on this device' }).click()
     await expect(compare).toBeDisabled()

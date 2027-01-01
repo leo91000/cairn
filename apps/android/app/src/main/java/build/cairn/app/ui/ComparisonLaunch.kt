@@ -175,16 +175,15 @@ internal fun CompareModels(
 ) {
     var sheet by rememberSaveable(agent.id, project.id) { mutableStateOf(false) }
     val focus = LocalFocusManager.current
-    TextButton(
-        onClick = {
-            focus.clearFocus()
-            vm.clearMessage()
-            sheet = true
-        },
+    ActionIcon(
+        "Comparer des modèles",
+        CairnIcons.Compare,
         enabled = !state.busy,
         modifier = Modifier.testTag("compare-models"),
     ) {
-        Text("Comparer des modèles")
+        focus.clearFocus()
+        vm.clearMessage()
+        sheet = true
     }
     if (!sheet) return
 

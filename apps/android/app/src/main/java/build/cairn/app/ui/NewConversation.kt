@@ -348,8 +348,9 @@ internal fun NewConversationIntro(
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         recents.forEach { target ->
                             val name = agents.find { it.id == target.agent }?.name.orEmpty()
+                            val place = projectName(target.project)
                             TargetChip(
-                                description = "Récent : $name · ${projectName(target.project)}",
+                                description = "Récent : $name · $place",
                                 enabled = enabled,
                                 open = null,
                                 onClick = { chooseRecent(target) },
@@ -357,17 +358,21 @@ internal fun NewConversationIntro(
                                 AgentAvatar(name, target.agent, 24.dp)
                                 Text(
                                     name,
+                                    Modifier.widthIn(max = 144.dp),
                                     style = MaterialTheme.typography.labelLarge,
-                                    maxLines = 1,
-                                )
-                                Text(
-                                    projectName(target.project),
-                                    Modifier.widthIn(max = 160.dp),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                                if (target.project.isEmpty() || place != name) {
+                                    Text(
+                                        place,
+                                        Modifier.widthIn(max = 160.dp),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
@@ -437,10 +442,12 @@ internal fun ComposerTarget(
     enabled: Boolean,
     /** Where a keyboard goes back once a choice is made. */
     focus: (TargetChoice) -> FocusRequester,
+    modifier: Modifier = Modifier,
     toggle: (TargetChoice) -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth()
+        modifier
+            .fillMaxWidth()
             .testTag("composer-target")
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 6.dp),

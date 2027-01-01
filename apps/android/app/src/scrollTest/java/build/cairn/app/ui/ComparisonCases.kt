@@ -277,9 +277,22 @@ abstract class ComparisonCases {
 
                 fun prepareLaunch() {
                     await(hasSetTextAction() and isEnabled())
+                    val field = compose.onNode(hasSetTextAction())
+                    val emptyHeight =
+                        compose
+                            .onNodeWithTag("conversation-composer")
+                            .getUnclippedBoundsInRoot()
+                            .let { it.bottom - it.top }
+                    field.performTextInput("Réparer le tri")
+                    await(hasTestTag("compare-models"))
+                    compose.onNodeWithTag("compare-models").assertIsDisplayed()
                     compose
-                        .onNode(hasSetTextAction())
-                        .performTextInput("Réparer le tri ghp_0123456789abcdefghij")
+                        .onNodeWithTag("conversation-composer")
+                        .assertHeightIsEqualTo(emptyHeight)
+                    compose.screenshot("comparison-composer", settle = true) {
+                        onNodeWithTag("conversation-composer")
+                    }
+                    field.performTextInput(" ghp_0123456789abcdefghij")
                     compose.onNodeWithTag("secret-review").performClick()
                     compose
                         .onNodeWithText("Ce n’est pas un secret · Inclure")
@@ -287,7 +300,10 @@ abstract class ComparisonCases {
                         .performClick()
                     compose.onNodeWithText("Fermer").performClick()
                     await(hasTestTag("compare-models"))
-                    compose.onNodeWithTag("compare-models").performClick()
+                    compose
+                        .onNodeWithTag("compare-models")
+                        .assertContentDescriptionEquals("Comparer des modèles")
+                        .performClick()
                     await(hasTestTag("comparison-tests"))
                     compose.onNode(hasText(comparison.task) and !hasSetTextAction()).assertExists()
                     compose

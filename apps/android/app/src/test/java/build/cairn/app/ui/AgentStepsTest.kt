@@ -104,6 +104,33 @@ class AgentStepsTest {
     private val presentations = events.map(::presentActivity)
 
     @Test
+    fun `a short timeline offers one action for the next step`() {
+        val calls = (1L..5L).map { presentActivity(command(it, "pnpm test suite-$it")) }
+        var count by mutableStateOf(4)
+        compose.setContent {
+            CairnTheme("dark") {
+                Box(
+                    Modifier.width(360.dp)
+                        .background(MaterialTheme.colorScheme.background)
+                        .padding(16.dp)
+                ) {
+                    AgentActions("short", calls.take(count), hideRunning = false)
+                }
+            }
+        }
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.runOnIdle { count = 5 }
+        compose.onNodeWithText("1–4 sur 5").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Dernières étapes (1)").assertDoesNotExist()
+        compose.onNodeWithText("Suivantes (1)").assertDoesNotExist()
+        capture("short-timeline")
+        compose.onNodeWithContentDescription("Suivantes (1)").assertIsDisplayed().performClick()
+        compose.onAllNodesWithTag("agent-step").assertCountEquals(5)
+        compose.onNodeWithTag("agent-actions").performClick()
+        compose.onAllNodesWithTag("agent-step").assertCountEquals(0)
+    }
+
+    @Test
     fun `a parallel completion does not push a visible call off the open page`() {
         val calls = (1L..33L).map { presentActivity(command(it, "echo task-$it")) }
         var phase by mutableStateOf(0)
@@ -123,16 +150,16 @@ class AgentStepsTest {
         val initial = top()
         compose.runOnIdle { phase = 1 }
         assertEquals(initial, top(), 1f)
-        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.onNodeWithContentDescription("Suivantes (1)").performClick()
         val advanced = top()
         compose.runOnIdle { phase = 2 }
         assertEquals(advanced, top(), 1f)
         compose.onNodeWithText("echo task-2").assertExists()
-        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithContentDescription("Actualiser (1)").performClick()
         compose.onNodeWithText("echo task-2").assertDoesNotExist()
         compose.runOnIdle { phase = 3 }
         compose.onNodeWithText("echo task-3").assertExists()
-        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithContentDescription("Actualiser (1)").performClick()
         compose.onNodeWithText("echo task-3").assertDoesNotExist()
         compose.onNodeWithText("echo task-32").assertExists()
     }
@@ -145,13 +172,13 @@ class AgentStepsTest {
         }
         val toggle = compose.onNodeWithTag("agent-actions")
         toggle.performClick()
-        compose.onNodeWithText("Précédentes").performClick()
+        compose.onNodeWithContentDescription("Précédentes").performClick()
         compose.onNodeWithText("echo task-1").assertExists()
         compose.mainClock.autoAdvance = false
         toggle.performClick()
         compose.mainClock.advanceTimeBy(48)
         compose.onNodeWithText("echo task-1").assertIsNotEnabled()
-        compose.onNodeWithText("Suivantes (30)").assertIsNotEnabled()
+        compose.onNodeWithContentDescription("Suivantes (30)").assertIsNotEnabled()
         compose.onNodeWithText("echo task-2").assertDoesNotExist()
         compose.mainClock.advanceTimeBy(BASE_MS + 100L)
         compose.onNodeWithText("echo task-1").assertDoesNotExist()
@@ -188,7 +215,7 @@ class AgentStepsTest {
         compose.runOnIdle { failed = true }
         success.assertDoesNotExist()
         compose.onNodeWithText("echo task-1").assertDoesNotExist()
-        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithContentDescription("Actualiser (1)").performClick()
         compose.onNodeWithText("echo task-1").assertIsDisplayed()
     }
 
@@ -219,7 +246,7 @@ class AgentStepsTest {
         compose.waitForIdle()
         compose.runOnIdle { phase = 2 }
         compose.onNodeWithText("echo task-3").assertIsDisplayed()
-        compose.onNodeWithText("Actualiser (1)").performClick()
+        compose.onNodeWithContentDescription("Actualiser (1)").performClick()
         compose.onNodeWithText("echo late").assertIsDisplayed()
     }
 
@@ -307,7 +334,7 @@ class AgentStepsTest {
         compose.onNodeWithText("Lire 2 fichiers").assertExists()
         compose.runOnIdle { failed = true }
         compose.onNodeWithText("Lire 2 fichiers").assertExists()
-        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.onNodeWithContentDescription("Suivantes (1)").performClick()
         compose.onNodeWithText("Échec").assertExists()
     }
 

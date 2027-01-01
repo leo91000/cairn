@@ -1866,17 +1866,32 @@ test('a link in the expanded table goes through the reply link handler', async (
   await expect(modal).toBeVisible()
 })
 
+test('a short timeline has one icon to reach the new step without a second toolbar', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 640 })
+  await page.evaluate(() => window.chatRendering.showSteps(Array.from({ length: 4 }, (_, i) => ({ id: String(i), status: 'done' }))))
+  const group = page.getByTestId('agent-actions')
+  await group.getByRole('button').first().click()
+  await page.evaluate(() => window.chatRendering.showSteps(Array.from({ length: 5 }, (_, i) => ({ id: String(i), status: 'done' }))))
+  await expect(group.getByText('1–4 of 5')).toBeVisible()
+  const next = group.getByRole('button', { name: 'Newer steps (1)' })
+  await expect(next).toHaveText('')
+  await expect(next.locator('.i-lucide-chevron-right')).toBeVisible()
+  await expect(group.getByRole('button', { name: /Jump to latest/ })).toHaveCount(0)
+  await next.click()
+  await expect(group.getByTestId('agent-step')).toHaveCount(5)
+})
+
 test('a long command keeps step checkmarks and the collapse button in view after expansion', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   await page.evaluate(() => window.chatRendering.showSteps([
     { id: `test ${'src/example.spec.ts '.repeat(12)}`, status: 'done' },
-    { id: 'build', status: 'done' },
+    ...Array.from({ length: 5 }, (_, i) => ({ id: `build ${i}`, status: 'done' as const })),
   ]))
 
   const group = page.getByTestId('agent-actions')
   await group.getByRole('button').first().click()
   const steps = group.getByTestId('agent-step')
-  await expect(steps).toHaveCount(2)
+  await expect(steps).toHaveCount(6)
   // The reveal temporarily clips overflow, which can hide the bug during the transition.
   await expect(group.locator('.steps-reveal-enter-active')).toHaveCount(0)
 
@@ -1934,7 +1949,7 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
       { id: 'c', status: 'done' },
     ], true))
     await expect(page.getByTestId('agent-step')).toHaveCount(1)
-    await page.getByText('Newer steps (2)').click()
+    await page.getByRole('button', { name: 'Newer steps (2)' }).click()
     await expect(page.getByTestId('agent-step')).toHaveCount(3)
     const marks = (await page.evaluate(runningMotion)).filter(name => /^step-(?:shake|pop)/.test(name))
     expect(marks).toEqual([])
@@ -1963,7 +1978,7 @@ for (const reducedMotion of ['reduce', 'no-preference'] as const) {
     expect(await page.evaluate(runningMotion)).toEqual(moving ? ['opacity', 'opacity', 'step-shake@Run b'] : [])
     await expect(page.getByTestId('agent-step')).toHaveCount(2)
     await settle()
-    await page.getByText('Newer steps (1)').click()
+    await page.getByRole('button', { name: 'Newer steps (1)' }).click()
     expect(await page.evaluate(runningMotion)).toEqual(moving ? ['step-arrive@Run c', 'step-connector-draw@Run b'] : [])
     await settle()
 

@@ -20,6 +20,7 @@ export const CircleX = 'i-lucide-circle-x' as const
 export const CirclePause = 'i-lucide-circle-pause' as const
 export const Clock = 'i-lucide-clock' as const
 export const Code = 'i-lucide-code' as const
+export const Columns2 = 'i-lucide-columns-2' as const
 export const Copy = 'i-lucide-copy' as const
 export const ExternalLink = 'i-lucide-external-link' as const
 export const Eye = 'i-lucide-eye' as const

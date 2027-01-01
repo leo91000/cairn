@@ -2551,43 +2551,45 @@ internal fun ChatPage(
                                     )
                                 }
                                 if (id == null && !noAgent)
-                                    ComposerTarget(
-                                        agentName,
-                                        composer.agent,
-                                        state.knownProjects,
-                                        composer.project,
-                                        open = choosingTarget,
-                                        enabled = composer.createdId == null && !state.busy,
-                                        focus = targetFocus::getValue,
-                                    ) {
-                                        choosingTarget = it.takeIf { choosingTarget != it }
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        ComposerTarget(
+                                            agentName,
+                                            composer.agent,
+                                            state.knownProjects,
+                                            composer.project,
+                                            open = choosingTarget,
+                                            enabled = composer.createdId == null && !state.busy,
+                                            focus = targetFocus::getValue,
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            choosingTarget = it.takeIf { choosingTarget != it }
+                                        }
+                                        if (
+                                            !dictating &&
+                                                !reviewingDraft &&
+                                                vm.receiptFor(draftKey, composer.submissionId) ==
+                                                    null &&
+                                                comparisonAgent != null &&
+                                                comparisonAgent.provider in comparisonProviders &&
+                                                chosenProvider in comparisonProviders &&
+                                                comparisonAgent.access.sandbox != "read-only" &&
+                                                panelProject != null &&
+                                                composer.createdId == null &&
+                                                composer.text.isNotBlank()
+                                        ) {
+                                            CompareModels(
+                                                vm,
+                                                state,
+                                                comparisonAgent,
+                                                panelProject,
+                                                composer,
+                                                chosenProvider,
+                                                draftKey,
+                                                open::get,
+                                                openChat,
+                                            )
+                                        }
                                     }
-                                if (
-                                    id == null &&
-                                        !noAgent &&
-                                        !dictating &&
-                                        !reviewingDraft &&
-                                        vm.receiptFor(draftKey, composer.submissionId) == null &&
-                                        comparisonAgent != null &&
-                                        comparisonAgent.provider in comparisonProviders &&
-                                        chosenProvider in comparisonProviders &&
-                                        comparisonAgent.access.sandbox != "read-only" &&
-                                        panelProject != null &&
-                                        composer.createdId == null &&
-                                        composer.text.isNotBlank()
-                                ) {
-                                    CompareModels(
-                                        vm,
-                                        state,
-                                        comparisonAgent,
-                                        panelProject,
-                                        composer,
-                                        chosenProvider,
-                                        draftKey,
-                                        open::get,
-                                        openChat,
-                                    )
-                                }
                                 val voice = vm.dictations[draftKey]
                                 val voiceProject =
                                     dictationProject(id, chat, composer.project, voice)

@@ -85,17 +85,20 @@ class HistoryScrollDeviceTest {
         compose.onNodeWithTag("agent-actions").performClick()
         compose.onAllNodesWithTag("agent-step").assertCountEquals(30)
         compose.onNodeWithText("35–64 sur 64").assertExists()
-        compose.onNodeWithText("Masquer les étapes").performScrollTo().assertIsDisplayed()
+        compose
+            .onNodeWithContentDescription("Masquer les étapes")
+            .performScrollTo()
+            .assertIsDisplayed()
         compose.runOnIdle { count = 65 }
-        compose.onNodeWithText("Dernières étapes (1)").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Dernières étapes (1)").assertIsDisplayed()
         compose.onNodeWithText("35–64 sur 65").assertExists()
-        compose.onNodeWithText("Précédentes").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Précédentes").performScrollTo().performClick()
         compose.onNodeWithText("5–34 sur 65").assertExists()
-        compose.onNodeWithText("Précédentes").performScrollTo().performClick()
+        compose.onNodeWithContentDescription("Précédentes").performScrollTo().performClick()
         compose.onAllNodesWithTag("agent-step").assertCountEquals(4)
-        compose.onNodeWithText("Suivantes (61)").performClick()
-        compose.onNodeWithText("Suivantes (31)").performClick()
-        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.onNodeWithContentDescription("Suivantes (61)").performClick()
+        compose.onNodeWithContentDescription("Suivantes (31)").performClick()
+        compose.onNodeWithContentDescription("Suivantes (1)").performClick()
         compose.onNodeWithText("36–65 sur 65").assertExists()
     }
 
