@@ -5,6 +5,7 @@ use crate::{
 };
 use serde_json::Value;
 use std::{
+    future::Future,
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -270,24 +271,119 @@ pub(super) async fn memory_current() -> Result<u64> {
         .ok_or_else(|| Error::unavailable("Native shared memory usage is unavailable."))
 }
 
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Why a submitted unit was not confirmed as started.
+pub(super) enum Unstarted {
+    /// It stayed out of the active state. `state` is the last one seen.
+    Expired { state: Option<&'static str> },
+    /// systemd could not be asked.
+    Unanswered {
+        error: Error,
+        state: Option<&'static str>,
+    },
+    /// The wait was cancelled, or the submission itself could not be observed.
+    Other(Error),
+}
+
+impl From<Unstarted> for Error {
+    fn from(unstarted: Unstarted) -> Self {
+        match unstarted {
+            Unstarted::Expired { .. } => Self::timeout(diagnostics::UNCONFIRMED_STARTUP),
+            Unstarted::Unanswered { error, .. } | Unstarted::Other(error) => error,
+        }
+    }
+}
+
+impl Unstarted {
+    /// Records what the unit was doing. Call it before stopping the unit, which
+    /// erases that, and once its outcome is settled: this read can take 4.5 s.
+    pub(super) async fn explain(
+        self,
+        attempt: &str,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Error {
+        let (Ok(unit), Ok(group)) = (unit(attempt), attempt_cgroup(attempt)) else {
+            return self.into();
+        };
+        let group = Path::new("/sys/fs/cgroup").join(group.trim_start_matches('/'));
+        let shown = show(&unit, "--property=ActiveState,MainPID");
+        self.explain_from(attempt, stop, shown, &group, Path::new("/proc"))
+            .await
+    }
+
+    async fn explain_from(
+        self,
+        attempt: &str,
+        stop: &tokio_util::sync::CancellationToken,
+        shown: impl Future<Output = Result<Option<String>>>,
+        group: &Path,
+        proc: &Path,
+    ) -> Error {
+        let (Self::Expired { state } | Self::Unanswered { state, .. }) = &self else {
+            return self.into();
+        };
+        let startup = tokio::select! {
+            biased;
+            () = stop.cancelled() => return self.into(),
+            startup = diagnostics::Startup::observe(*state, shown, group, proc) => startup,
+        };
+        startup.emit(attempt);
+
+        match self {
+            Self::Expired { .. } => Error::timeout(startup.message()),
+            other => other.into(),
+        }
+    }
+}
+
+/// The properties of a unit as `Name=value` lines, unless systemd refuses.
+async fn show(unit: &str, properties: &str) -> Result<Option<String>> {
+    let result = output("/usr/bin/systemctl", &["show", unit, properties]).await?;
+    Ok(result
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&result.stdout).into_owned()))
+}
+
 pub(super) async fn wait_started(
     attempt: &str,
     stop: &tokio_util::sync::CancellationToken,
-) -> Result<()> {
-    let unit = unit(attempt)?;
-    let arguments = ["show", &unit, "--property=ActiveState", "--value"];
-    tokio::time::timeout(Duration::from_secs(30), async {
+) -> std::result::Result<(), Unstarted> {
+    let unit = unit(attempt).map_err(Unstarted::Other)?;
+    confirm_started(stop, STARTUP_TIMEOUT, || {
+        show(&unit, "--property=ActiveState")
+    })
+    .await
+}
+
+async fn confirm_started<F, Fut>(
+    stop: &tokio_util::sync::CancellationToken,
+    timeout: Duration,
+    show: F,
+) -> std::result::Result<(), Unstarted>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<Option<String>>>,
+{
+    let mut state = None;
+    let confirmed = tokio::time::timeout(timeout, async {
         loop {
-            tokio::select! {
-                () = stop.cancelled() => return Err(Error::conflict("Native execution stopped before CPU control was ready.")),
-                result = output("/usr/bin/systemctl", &arguments) => {
-                    let result = result?;
-                    if result.status.success() && result.stdout == b"active\n" { return Ok(()); }
-                },
+            let shown = tokio::select! {
+                biased;
+                () = stop.cancelled() => return Err(Unstarted::Other(Error::conflict("Native execution stopped before CPU control was ready."))),
+                shown = show() => shown,
+            };
+            let shown = shown.map_err(|error| Unstarted::Unanswered { error, state })?;
+            state = shown.as_deref().and_then(diagnostics::shown_state).or(state);
+            if shown.is_some() && state == Some("active") {
+                return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }).await.map_err(|_| Error::timeout("Native workload startup was not confirmed."))?
+    })
+    .await;
+    confirmed.unwrap_or(Err(Unstarted::Expired { state }))
 }
 
 /// Buffered writes queued beyond what keeps a fast disk busy only delay the
@@ -1688,6 +1784,137 @@ mod tests {
         .await
         .unwrap();
         require_controllers(root.path()).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_startup_keeps_the_last_state_seen_until_its_deadline() {
+        const STARTING: Option<&str> = Some("ActiveState=activating\n");
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let wait = Duration::from_secs(30);
+        let answers = |answers: &'static [Option<&'static str>]| {
+            let round = std::cell::Cell::new(0);
+            move || {
+                let answer = answers[round.get().min(answers.len() - 1)];
+                round.set(round.get() + 1);
+                async move { Ok(answer.map(str::to_owned)) }
+            }
+        };
+        let confirmed = confirm_started(
+            &stop,
+            wait,
+            answers(&[None, STARTING, Some("ActiveState=active\n")]),
+        );
+        assert!(confirmed.await.is_ok());
+
+        // systemd then stops answering usefully: the state it gave is still known.
+        let expired = confirm_started(&stop, wait, answers(&[STARTING, None])).await;
+        assert!(matches!(
+            expired,
+            Err(Unstarted::Expired {
+                state: Some("activating")
+            })
+        ));
+        let Err(unstarted) = expired else { return };
+        let plain = Error::from(unstarted);
+        assert_eq!(
+            (plain.status, plain.message.as_str()),
+            (408, "Native workload startup was not confirmed.")
+        );
+
+        let failed = confirm_started(&stop, wait, || async {
+            Err(Error::timeout("Native supervisor operation timed out."))
+        });
+        assert!(matches!(
+            failed.await,
+            Err(Unstarted::Unanswered { state: None, .. })
+        ));
+
+        stop.cancel();
+        let stopped = confirm_started(&stop, wait, answers(&[STARTING])).await;
+        assert!(matches!(stopped, Err(Unstarted::Other(error)) if error.status == 409));
+    }
+
+    /// Emits the startup report alone: a parallel test would share its callsite.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_startup_says_what_its_unit_was_doing() {
+        let (group, proc) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let statistics =
+            "usage_usec 17045123\nuser_usec 1045000\nsystem_usec 16000123\nthrottled_usec 0\n";
+        std::fs::write(group.path().join("cpu.stat"), statistics).unwrap();
+        std::fs::write(group.path().join("cpu.stat.local"), "throttled_usec 2500\n").unwrap();
+        std::fs::write(group.path().join("cgroup.procs"), "").unwrap();
+        std::fs::create_dir(group.path().join("runner")).unwrap();
+        std::fs::write(group.path().join("runner/cgroup.procs"), "43\n44\n").unwrap();
+        for (pid, mounts) in [("42", "1\n2\n3\n"), ("43", "1\n2\n")] {
+            std::fs::create_dir(proc.path().join(pid)).unwrap();
+            std::fs::write(proc.path().join(pid).join("mountinfo"), mounts).unwrap();
+        }
+        let output = crate::test_capture::Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(output.clone())
+            .finish();
+        let _logs = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
+        let stop = tokio_util::sync::CancellationToken::new();
+        let explain = async |unstarted: Unstarted, shown: Option<&str>| {
+            let shown = async { Ok(shown.map(str::to_owned)) };
+            output.clear();
+            let error = unstarted
+                .explain_from("attempt", &stop, shown, group.path(), proc.path())
+                .await;
+            (error.status, error.message, output.text())
+        };
+
+        let busy = Unstarted::Expired { state: None };
+        let shown = "MainPID=42\nActiveState=activating\n";
+        let (status, message, logs) = explain(busy, Some(shown)).await;
+        assert_eq!(status, 408);
+        assert_eq!(
+            message,
+            "Native workload startup was not confirmed. The last state of its unit was activating, after 17.0 s of CPU time."
+        );
+        assert!(
+            logs.contains("answered=true active_state=\"activating\" cpu_ms=17045 user_ms=1045 system_ms=16000 throttled_ms=2 mounts=3"),
+            "{logs}"
+        );
+
+        // A systemd that does not answer does not hide the other observations.
+        let state = Some("activating");
+        let (_, message, logs) = explain(Unstarted::Expired { state }, None).await;
+        assert_eq!(
+            message,
+            "Native workload startup was not confirmed. systemd did not answer a last request. The last state of its unit was activating, after 17.0 s of CPU time."
+        );
+        assert!(
+            logs.contains("answered=false active_state=\"activating\" cpu_ms=17045 user_ms=1045 system_ms=16000 throttled_ms=2 mounts=2"),
+            "{logs}"
+        );
+        let error = Error::timeout("Native supervisor operation timed out.");
+        let silent = Unstarted::Unanswered { error, state: None };
+        let (status, message, logs) = explain(silent, None).await;
+        assert_eq!(
+            (status, message.as_str()),
+            (408, "Native supervisor operation timed out.")
+        );
+        assert!(
+            logs.contains("answered=false active_state=\"unavailable\" cpu_ms=17045"),
+            "{logs}"
+        );
+
+        // A stop keeps its own deadline, even while systemd is still silent.
+        output.clear();
+        let pending = std::future::pending();
+        let interrupted = Unstarted::Expired { state }.explain_from(
+            "attempt",
+            &stop,
+            pending,
+            group.path(),
+            proc.path(),
+        );
+        let (error, ()) = tokio::join!(interrupted, async { stop.cancel() });
+        assert_eq!(error.message, "Native workload startup was not confirmed.");
+        assert!(output.text().is_empty(), "{}", output.text());
     }
 
     #[tokio::test]

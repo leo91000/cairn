@@ -2778,9 +2778,12 @@ impl Controller {
         let startup_wait = CancellationToken::new();
         let started = tokio::select! {
             result = systemd::wait_started(id, &startup_wait) => result,
-            result = child.wait() => result.map(|_| ()).map_err(Error::from),
+            result = child.wait() => result
+                .map(|_| ())
+                .map_err(|error| systemd::Unstarted::Other(error.into())),
         };
-        if let Err(error) = started {
+        if let Err(unstarted) = started {
+            let error = unstarted.explain(id, &stop).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
             drop(launch_fence);
