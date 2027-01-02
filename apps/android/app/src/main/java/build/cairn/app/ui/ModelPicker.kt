@@ -208,14 +208,19 @@ private val OpenAiMark by lazy {
 }
 
 @Composable
-internal fun ProviderMark(provider: String, size: Dp = 20.dp, tint: Color? = null) {
+internal fun ProviderMark(
+    provider: String,
+    size: Dp = 20.dp,
+    tint: Color? = null,
+    engine: Engine? = null,
+) {
     val claude = provider == "claude"
     Icon(
         when (provider) {
             "claude" -> ClaudeMark
             "opencode" -> OpenCodeMark
             "antigravity" -> GeminiMark
-            ACP -> CairnIcons.Hub
+            ACP -> engine?.mark ?: CairnIcons.Hub
             else -> OpenAiMark
         },
         null,
@@ -397,6 +402,7 @@ internal fun ModelPicker(
             .takeIf { it != STANDARD_SPEED }
             ?.let { speedLabel(it, knownTiers) + if (speedUncertain) " demandée" else "" }
             .orEmpty()
+    val selectedEngine = modelEngine(provider, selected?.description)
     val modelLabel =
         listOfNotNull(
                 selected?.displayName?.ifBlank { selected.model }
@@ -408,7 +414,9 @@ internal fun ModelPicker(
             .joinToString(" · ")
     val summary =
         listOfNotNull(
-                if (changeProvider != null || field) providerLabel(provider) else null,
+                if (changeProvider != null || field)
+                    selectedEngine?.label ?: providerLabel(provider)
+                else null,
                 modelLabel,
                 effectiveEffort
                     .takeIf { it.isNotBlank() }
@@ -428,6 +436,7 @@ internal fun ModelPicker(
         if (field)
             FieldTrigger(
                 provider,
+                selectedEngine,
                 modelLabel,
                 effectiveEffort,
                 speedTag,
@@ -436,7 +445,17 @@ internal fun ModelPicker(
                 fallback,
                 ::show,
             )
-        else PillTrigger(provider, modelLabel, effectiveEffort, speedTag, enabled, summary, ::show)
+        else
+            PillTrigger(
+                provider,
+                selectedEngine,
+                modelLabel,
+                effectiveEffort,
+                speedTag,
+                enabled,
+                summary,
+                ::show,
+            )
     }
     if (open)
         ModalBottomSheet(
@@ -582,6 +601,7 @@ internal fun ModelPicker(
                 val text =
                     listOfNotNull(
                             providerLabel(value),
+                            modelEngine(value, item.description)?.label,
                             item.displayName,
                             item.model,
                             item.resolvedModel,
@@ -607,8 +627,14 @@ internal fun ModelPicker(
                         }
                 }
             val searchCandidates =
-                if (query.isBlank() || changeProvider == null) emptyList()
-                else offeredAgents.map { it.provider }.filter { it != provider }
+                if (changeProvider == null) emptyList()
+                else
+                    offeredAgents
+                        .map { it.provider }
+                        .filter {
+                            it != provider &&
+                                (query.isNotBlank() || (field && it == ACP && !fallback))
+                        }
             val searchAgents = searchCandidates.filter {
                 connectionFor(it) == true && (refreshCatalog == null || verified[it] == true)
             }
@@ -641,6 +667,7 @@ internal fun ModelPicker(
                     .filter { item ->
                         val resolved = item.resolvedModel
                         !item.hidden &&
+                            (query.isNotBlank() || modelEngine(value, item.description) != null) &&
                             matches(value, item) &&
                             !(value == "claude" &&
                                 item.model == "default" &&
@@ -806,6 +833,37 @@ internal fun ModelPicker(
                             }
                         }
                     }
+                    if (query.isBlank() && otherResults.isNotEmpty()) {
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .heightIn(max = 144.dp)
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            otherResults.forEach { (value, item) ->
+                                val engine = modelEngine(value, item.description) ?: return@forEach
+                                OutlinedButton(
+                                    onClick = {
+                                        pendingResult = value to item.model
+                                        finishSearch()
+                                        changeProvider(value)
+                                    },
+                                    enabled = enabled,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    ProviderMark(value, 18.dp, engine = engine)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(engine.label)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        item.displayName.substringBeforeLast(" · "),
+                                        Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
                     if (unconnected.isNotEmpty())
                         UnconnectedAgents(unconnected.map { it.provider }, connect)
                     val alternateAgents = offeredAgents.filterNot { retained(it.provider) }
@@ -962,6 +1020,7 @@ internal fun ModelPicker(
                         val isDefaultChoice = item == defaultEntry
                         val isSelected = selectedRow(item)
                         val routes = visibleRoutes(item)
+                        val engine = modelEngine(provider, item.description)
                         val cardTitle =
                             if (
                                 item.model == "default" &&
@@ -984,33 +1043,39 @@ internal fun ModelPicker(
                             routes
                                 .takeIf { it.isNotEmpty() }
                                 ?.joinToString(", puis ", "Via ") { it.providerName }
+                                ?: engine?.label
                                 ?: item.description,
                             isSelected,
                             enabled,
                             badge = cardBadge,
+                            engine = engine,
                         ) {
                             chooseRow(item)
                         }
                     }
-                    otherResults.forEach { (value, item) ->
-                        ModelCard(
-                            item.displayName.ifBlank { item.model },
-                            providerLabel(value),
-                            false,
-                            enabled,
-                        ) {
-                            pendingResult = value to item.model
-                            finishSearch()
-                            changeProvider?.invoke(value)
-                        }
-                    }
-                    if (
-                        searchCandidates.any { verified[it] == false } ||
-                            searchAgents.any {
-                                searched[it] == false ||
-                                    catalogs?.get(it)?.stale == true ||
-                                    !catalogs?.get(it)?.error.isNullOrBlank()
+                    if (query.isNotBlank())
+                        otherResults.forEach { (value, item) ->
+                            val engine = modelEngine(value, item.description)
+                            ModelCard(
+                                item.displayName.ifBlank { item.model },
+                                engine?.label ?: providerLabel(value),
+                                false,
+                                enabled,
+                                engine = engine,
+                            ) {
+                                pendingResult = value to item.model
+                                finishSearch()
+                                changeProvider?.invoke(value)
                             }
+                        }
+                    if (
+                        query.isNotBlank() &&
+                            (searchCandidates.any { verified[it] == false } ||
+                                searchAgents.any {
+                                    searched[it] == false ||
+                                        catalogs?.get(it)?.stale == true ||
+                                        !catalogs?.get(it)?.error.isNullOrBlank()
+                                })
                     )
                         Text(
                             "Certains résultats peuvent manquer.",
@@ -1021,9 +1086,10 @@ internal fun ModelPicker(
                     val awaitingInventory =
                         searchCatalog != null && searchAgents.any { it !in searched }
                     if (
-                        awaitingAvailability ||
-                            awaitingInventory ||
-                            (refreshing && query.isNotBlank() && !disconnected)
+                        query.isNotBlank() &&
+                            (awaitingAvailability ||
+                                awaitingInventory ||
+                                (refreshing && !disconnected))
                     )
                         Text("Recherche en cours…", style = MaterialTheme.typography.bodySmall)
                     else if (models.isEmpty() && otherResults.isEmpty() && query.isNotBlank())
@@ -1126,6 +1192,7 @@ internal fun ModelPicker(
 @Composable
 private fun PillTrigger(
     provider: String,
+    engine: Engine?,
     model: String,
     effort: String,
     speed: String,
@@ -1149,7 +1216,7 @@ private fun PillTrigger(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            ProviderMark(provider, 18.dp)
+            ProviderMark(provider, 18.dp, engine = engine)
             Text(
                 model,
                 Modifier.weight(1f, fill = false),
@@ -1201,6 +1268,7 @@ private fun PillTrigger(
 @Composable
 private fun FieldTrigger(
     provider: String,
+    engine: Engine?,
     model: String,
     effort: String,
     speed: String,
@@ -1239,11 +1307,11 @@ private fun FieldTrigger(
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                ProviderMark(provider, 22.dp)
+                ProviderMark(provider, 22.dp, engine = engine)
             }
             Column(Modifier.weight(1f)) {
                 Text(
-                    providerLabel(provider),
+                    engine?.label ?: providerLabel(provider),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1338,6 +1406,8 @@ internal fun ProviderTile(
     enabled: Boolean,
     modifier: Modifier,
     connectionRequired: Boolean = false,
+    engine: Engine? = null,
+    label: String? = null,
     choose: () -> Unit,
 ) {
     val accent = if (provider == "claude") ClaudeTint else MaterialTheme.colorScheme.primary
@@ -1360,11 +1430,11 @@ internal fun ProviderTile(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            ProviderMark(provider, 26.dp)
+            ProviderMark(provider, 26.dp, engine = engine)
             Text(
-                providerLabel(provider),
+                label ?: engine?.label ?: providerLabel(provider),
                 style = MaterialTheme.typography.titleSmall,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
             )
@@ -1394,6 +1464,7 @@ private fun ModelCard(
     selected: Boolean,
     enabled: Boolean,
     badge: String = "",
+    engine: Engine? = null,
     choose: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1420,6 +1491,7 @@ private fun ModelCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (engine != null) ProviderMark(ACP, engine = engine)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

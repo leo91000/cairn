@@ -23,6 +23,7 @@ import {
 import { brands } from '../accounts'
 import { analytics } from '../analytics'
 import { state } from '../api'
+import { modelEngine } from '../engine-cards'
 import {
   Check,
   ChevronDown,
@@ -42,6 +43,7 @@ import {
   speedTier,
 } from '../speeds'
 import { iconButton } from '../ui'
+import EngineMark from './EngineMark.vue'
 import Icon from './Icon.vue'
 import UiHelp from './UiHelp.vue'
 
@@ -173,6 +175,7 @@ const fallback = computed(() => {
   const item = findCatalogModel(catalog.value.models, provider.value, value)
   return item?.displayName || item?.model || inheritedModel.value
 })
+const selectedEngine = computed(() => modelEngine(provider.value, selected.value?.description))
 const modelLabel = computed(() => [selected.value?.displayName || selected.value?.model || effectiveModel.value || (provider.value === 'acp' ? 'Choose an instance and model' : 'Default model'), route.value?.providerName].filter(Boolean).join(' · '))
 const followsReasoningDefault = computed(() => inheriting.value && (!model.value || (props.variant === 'field' && props.defaultSource === 'agent' && !!inheritedReasoning.value)))
 const defaultEffort = computed(() => (followsReasoningDefault.value ? inheritedReasoning.value || selected.value?.defaultReasoningEffort : selected.value?.defaultReasoningEffort) || '')
@@ -200,7 +203,7 @@ const speedDefault = computed(() => inheritedSpeed.value
 const defaultSpeedValue = computed(() => effectiveSpeed('', inheritedSpeed.value))
 const hasKnownDefaultSpeed = computed(() => tiers.value.some(tier => tier.id === defaultSpeedValue.value))
 const unsupportedSpeed = computed(() => !!speed.value && !tiers.value.some(tier => tier.id === speed.value))
-const summary = computed(() => [current.value.label, modelLabel.value, effectiveEffort.value && `${effortLabel(effectiveEffort.value)} reasoning`, speedTag.value && `${speedTag.value.replace(/( requested)?$/, ' speed$1')}`].filter(Boolean).join(' · '))
+const summary = computed(() => [selectedEngine.value?.label ?? current.value.label, modelLabel.value, effectiveEffort.value && `${effortLabel(effectiveEffort.value)} reasoning`, speedTag.value && `${speedTag.value.replace(/( requested)?$/, ' speed$1')}`].filter(Boolean).join(' · '))
 const redundantClaudeDefault = computed(() => {
   if (provider.value !== 'claude')
     return undefined
@@ -242,15 +245,15 @@ const visible = computed(() => {
   return list
 })
 
-function matches(item: CodingAgentModel, label: string, alias?: CodingAgentModel) {
-  const text = [label, item.displayName, item.model, item.resolvedModel, alias?.model, alias?.displayName].join(' ').toLowerCase()
+function matches(item: CodingAgentModel, label: string, alias?: CodingAgentModel, value: Provider = provider.value) {
+  const text = [label, modelEngine(value, item.description)?.label, item.displayName, item.model, item.resolvedModel, alias?.model, alias?.displayName].join(' ').toLowerCase()
   return query.value.trim().toLowerCase().split(/\s+/).every(word => text.includes(word))
 }
 
 // Even a saved agent needs a fresh availability check for cross-agent search.
-const searchCandidates = computed(() => query.value.trim()
-  ? providers.value.filter(agent => agent.value !== provider.value)
-  : [])
+// The ACP inventory is local. Offer connected built-ins in the agent editor without a search.
+const searchCandidates = computed(() => providers.value.filter(agent =>
+  agent.value !== provider.value && (query.value.trim() || (open.value && props.variant === 'field' && agent.value === 'acp'))))
 const searchAgents = computed(() => searchCandidates.value.filter(({ value }) => {
   const { connection, catalog } = modelCatalogs[value]
   return connection.loaded && !connection.loading && !connection.failed && catalog.connected === true
@@ -277,12 +280,12 @@ const otherResults = computed(() => searchAgents.value.flatMap((agent) => {
   if (loading || !loaded || !inventoryReceived)
     return []
   return models.filter((item) => {
-    if (item.hidden || !matches(item, agent.label))
+    if (item.hidden || (!query.value.trim() && !modelEngine(agent.value, item.description)) || !matches(item, agent.label, undefined, agent.value))
       return false
     const resolved = item.resolvedModel
     return agent.value !== 'claude' || item.model !== 'default' || !resolved
-      || !models.some(alias => !alias.hidden && isClaudeDirectDefaultAlias(alias, resolved) && matches(alias, agent.label))
-  }).map(item => ({ agent, item }))
+      || !models.some(alias => !alias.hidden && isClaudeDirectDefaultAlias(alias, resolved) && matches(alias, agent.label, undefined, agent.value))
+  }).map(item => ({ agent, item, engine: modelEngine(agent.value, item.description) }))
 }))
 const searchLoading = computed(() =>
   searchCandidates.value.some(({ value }) => modelCatalogs[value].connection.loading)
@@ -380,7 +383,8 @@ const choices = computed(() => [
       item,
       isDefaultChoice,
       label: cardLabel(item),
-      description: item.description,
+      engine: modelEngine(provider.value, item.description),
+      description: modelEngine(provider.value, item.description)?.label ?? item.description,
       badge: cardBadge(item, isDefaultChoice),
       chosen,
       routes: item.routes?.filter(route => !route.hidden || route.model === (model.value || inheritedModel.value)) ?? [],
@@ -622,11 +626,17 @@ onBeforeUnmount(() => removeEventListener('resize', place))
     @click="show"
   >
     <span class="grid shrink-0 place-items-center" :class="variant === 'field' ? 'size-10 rounded-xl bg-hover/70' : 'size-5'">
-      <Icon :name="current.icon" :size="variant === 'field' ? 20 : 14" :class="current.text" />
+      <EngineMark v-if="selectedEngine" :engine="selectedEngine" :size="variant === 'field' ? 20 : 14" />
+      <Icon
+        v-else
+        :name="current.icon"
+        :size="variant === 'field' ? 20 : 14"
+        :class="current.text"
+      />
     </span>
     <template v-if="variant === 'field'">
       <span class="flex min-w-0 flex-1 flex-col">
-        <span class="text-3xs font-semibold tracking-wide text-muted uppercase">{{ current.label }}</span>
+        <span class="text-3xs font-semibold tracking-wide text-muted uppercase">{{ selectedEngine?.label ?? current.label }}</span>
         <span class="truncate text-sm font-semibold text-ink">{{ modelLabel }}</span>
         <span v-if="effectiveEffort || appliedSpeed !== STANDARD_SPEED" class="flex items-center gap-1 text-2xs text-muted">
           <template v-if="effectiveEffort">{{ effortLabel(effectiveEffort) }} reasoning</template>
@@ -720,6 +730,20 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                 <span class="wrap-anywhere">{{ item.label }}</span>
                 <span v-if="modelCatalogs[item.value].catalog.connected === false" class="mt-1 text-3xs font-medium text-warning">Connection required</span>
               </span>
+            </button>
+          </div>
+          <div v-if="!query.trim() && otherResults.length" class="grid max-h-32 gap-1 overflow-y-auto">
+            <button
+              v-for="{ agent, item, engine } in otherResults"
+              :key="item.model"
+              type="button"
+              class="flex min-h-11 items-center gap-2 rounded-xl border border-line px-3 text-left text-xs hover:bg-hover"
+              :disabled="disabled"
+              @click="selectResult(agent.value, item)"
+            >
+              <EngineMark v-if="engine" :engine="engine" :size="18" />
+              <strong>{{ engine?.label }}</strong>
+              <span class="min-w-0 flex-1 truncate text-muted">{{ (item.displayName || item.model).replace(/ · [^·]+$/, '') }}</span>
             </button>
           </div>
           <div v-if="unconnected.length" class="flex items-center justify-between gap-3 rounded-xl border border-dashed border-control px-3 py-2.5 text-2xs">
@@ -837,6 +861,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
                     :disabled="disabled"
                     @click="selectRow(option)"
                   >
+                    <EngineMark v-if="'engine' in option && option.engine" :engine="option.engine" :size="20" />
                     <span class="flex min-w-0 flex-1 flex-col gap-0.5">
                       <span class="flex flex-wrap items-center gap-2">
                         <span class="text-sm font-semibold wrap-anywhere">{{ option.label }}</span>
@@ -857,21 +882,26 @@ onBeforeUnmount(() => removeEventListener('resize', place))
               </template>
             </div>
             <button
-              v-for="{ agent, item } in otherResults"
+              v-for="{ agent, item, engine } in query.trim() ? otherResults : []"
               :key="`${agent.value}:${item.model}`"
               type="button"
               class="flex min-h-11 w-full items-center gap-2 rounded-xl px-3 py-2 text-left text-sm hover:bg-hover"
               :disabled="disabled"
               @click="selectResult(agent.value, item)"
             >
-              <Icon :name="agent.icon" :size="16" :class="agent.text" />
+              <EngineMark v-if="engine" :engine="engine" :size="16" /><Icon
+                v-else
+                :name="agent.icon"
+                :size="16"
+                :class="agent.text"
+              />
               <span class="min-w-0 flex-1 font-semibold wrap-anywhere">{{ cardLabel(item, agent.label) }}</span>
-              <span class="text-xs text-muted">{{ agent.label }}</span>
+              <span class="text-xs text-muted">{{ engine?.label ?? agent.label }}</span>
             </button>
-            <p v-if="searchLoading" class="p-2 text-xs text-muted" role="status">
+            <p v-if="query && searchLoading" class="p-2 text-xs text-muted" role="status">
               Searching connected agents…
             </p>
-            <p v-if="searchIncomplete" class="p-2 text-xs text-warning" role="status">
+            <p v-if="query && searchIncomplete" class="p-2 text-xs text-warning" role="status">
               Some model results may be missing.
             </p>
             <p v-if="query && (disconnected || !results.length) && !otherResults.length && !searchLoading && (disconnected || !catalog.loading)" class="py-3 text-center text-xs text-muted">

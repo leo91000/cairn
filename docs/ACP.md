@@ -1,6 +1,6 @@
 # ACP instances
 
-Use Connections → ACP to search the local catalog. Each entry identifies the
+In Connections, select Grok Build or Mistral Vibe directly. AWS Kiro stays disabled during qualification. Use **Other ACP engine** to search the remaining approved profiles. Expand **Technical details** to inspect the
 publisher, distribution, license, release, SHA-256 and execution target. Searching
 does no network I/O. Only a signed-in installation owner can **Prepare and connect**
 using the authentication method for that profile. Use a distinct name for each connection.
@@ -23,7 +23,7 @@ Vibe and local profiles use keys.
 
 ## Grok subscription
 
-In Connections, add an ACP account, name it and search for Grok Build. Choose
+In Connections, add an account, choose **Grok Build** and edit the suggested name if needed. Choose
 **Sign in to Grok**, open the xAI verification page and check the device code.
 The [official CLI](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md)
 handles login on the Linux x86-64 manager. It also runs on the selected node.

@@ -19,9 +19,9 @@ internal fun ComposeContentTestRule.connectAcp(subscription: Boolean = false) {
         """{"accountId":"fixture","provider":"acp","state":"pending","phase":"authorizing","url":"https://accounts.x.ai/device","code":"DEMO-1234"}"""
     val sent = CopyOnWriteArrayList<JsonObject>()
     val vibe = "Mistral Vibe 1.0 · Apache-2.0 · Python"
-    val sameBinary = "Local · Team 1 · SHA-256 ${"a".repeat(64)}"
-    val first = "$sameBinary · manifest local-aaa"
-    val second = "$sameBinary · manifest local-bbb"
+    val sameBinary = "SHA-256 ${"a".repeat(64)}"
+    val first = "Local · Team 1 · manifest local-aaa · $sameBinary"
+    val second = "Local · Team 1 · manifest local-bbb · $sameBinary"
     MockWebServer().use { server ->
         server.dispatcher =
             object : Dispatcher() {
@@ -32,8 +32,8 @@ internal fun ComposeContentTestRule.connectAcp(subscription: Boolean = false) {
                             "GET /api/account/session" -> beaconAccountFixture("fixture")
                             "GET /api/installations/fixture/api/accounts/providers/acp" ->
                                 """{"kind":"available","providers":[
-                                    {"id":"vibe-v1","name":"$vibe"},
-                                    {"id":"qualification-only-kiro","name":"Kiro"},
+                                    {"id":"vibe-3.2.9","name":"$vibe"},
+                                    {"id":"qualification-only-kiro-3.14.0","name":"Kiro"},
                                     {"id":"$GROK_BUILD","name":"Grok Build"},
                                     {"id":"local-aaa","name":"$first"},
                                     {"id":"local-bbb","name":"$second"}
@@ -84,19 +84,23 @@ internal fun ComposeContentTestRule.connectAcp(subscription: Boolean = false) {
                         )
                 }
             }
-            waitUntil(15000) { onAllNodesWithText(vibe).fetchSemanticsNodes().isNotEmpty() }
+            waitUntil(15000) {
+                onAllNodesWithText("Mistral Vibe").fetchSemanticsNodes().isNotEmpty()
+            }
             val submit = onNodeWithText("Préparer et connecter")
             submit.assertIsNotEnabled()
-            onNodeWithText("Kiro", substring = true).assertIsNotEnabled()
+            onNodeWithText("AWS Kiro").assertIsNotEnabled()
             onNode(hasText("Clé API") and !isEnabled()).assertIsNotEnabled()
-            onNodeWithText("Nom de l’instance").performScrollTo().performTextInput("Studio")
-            onNodeWithTag("acp-search").performScrollTo().performTextInput("python")
-            onNodeWithText(first).assertDoesNotExist()
-            onNodeWithText(vibe).performScrollTo().performClick()
+            onNodeWithText("Mistral Vibe").performScrollTo().performClick()
+            onNodeWithTag("acp-search").assertDoesNotExist()
+            onNode(hasText("Mistral Vibe") and hasSetTextAction()).assertExists()
+            onNodeWithText(vibe).assertDoesNotExist()
+            onNodeWithText("Détails techniques").performScrollTo().performClick()
+            onNodeWithText(vibe).assertExists()
+            onNodeWithText("Nom").performScrollTo().performTextReplacement("Studio")
             val key = onNode(hasText("Clé API") and hasSetTextAction())
             key.performScrollTo().performTextInput("synthetic-vibe-key")
             submit.assertIsEnabled()
-            onNodeWithTag("acp-search").performScrollTo().performTextClearance()
             onNodeWithText("Grok Build").performScrollTo().performClick()
             onNodeWithText("Se connecter à Grok").assertIsEnabled()
             key.assertDoesNotExist()
@@ -113,14 +117,19 @@ internal fun ComposeContentTestRule.connectAcp(subscription: Boolean = false) {
                 assertNull(input["apiKey"]?.jsonPrimitive?.contentOrNull)
                 return
             }
-            onNodeWithText(first).performScrollTo().performClick()
+            onNodeWithText("Autre moteur ACP").performScrollTo().performClick()
+            val firstLabel = "Local · Team 1 · aaa"
+            val secondLabel = "Local · Team 1 · bbb"
+            onNodeWithText(firstLabel).performScrollTo().performClick()
+            key.assertIsEnabled()
+            onNodeWithText("Détails techniques").performScrollTo().performClick()
+            onNodeWithText(first).assertExists()
             submit.assertIsNotEnabled()
             assertTrue(sent.isEmpty())
-            onNodeWithText(first).assertExists()
-            onNodeWithText(second).assertExists()
+            onNodeWithText(secondLabel).assertExists()
             onNodeWithTag("acp-search").performScrollTo().performTextInput("Team local-bbb")
-            onNodeWithText(first).assertDoesNotExist()
-            onNodeWithText(second).performScrollTo().performClick()
+            onNodeWithText(firstLabel).assertDoesNotExist()
+            onNodeWithText(secondLabel).performScrollTo().performClick()
             key.performScrollTo().performTextInput("synthetic-second-key")
             submit.performScrollTo().performClick()
             waitUntil(15000) {

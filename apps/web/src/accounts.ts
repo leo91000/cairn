@@ -28,6 +28,7 @@ import { replaceCodingAgentAccountKey } from '../../../packages/contracts/genera
 import { submitCodingAgentAccountCode } from '../../../packages/contracts/generated/submitCodingAgentAccountCode'
 import { analytics } from './analytics'
 import { api, notify } from './api'
+import { grokBuild } from './engine-cards'
 import {
   BrandClaude,
   BrandGemini,
@@ -78,8 +79,6 @@ export const brands: Record<Provider, {
 
 /** The model provider of an Antigravity account signed in with a Google account. */
 export const googleAccount = 'google'
-
-export const grokBuild = 'grok-1.0.122'
 
 /** Shown beside the Google account choice: what Google's Antigravity terms still limit. */
 export const antigravityTermsNotice = 'Google’s Antigravity terms let Cairn run Antigravity with your own Google account. Keep the account to yourself: the terms forbid sharing one account’s access between several people.'

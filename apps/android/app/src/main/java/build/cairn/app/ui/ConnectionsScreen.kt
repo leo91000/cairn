@@ -450,6 +450,7 @@ fun ConnectionsScreen(
 
     if (choosing)
         AddConnectionSheet(
+            vm,
             catalog,
             addMcp = {
                 choosing = false
@@ -493,7 +494,7 @@ fun ConnectionsScreen(
 
 private fun Account.matches(text: String) =
     text.isEmpty() ||
-        listOfNotNull(name, email, modelProviderName, providerLabel(provider)).any {
+        listOfNotNull(name, email, engine?.label, modelProviderName, providerLabel(provider)).any {
             it.lowercase().contains(text)
         }
 
@@ -594,7 +595,7 @@ private fun AccountsSection(
         }
         if (all.isEmpty()) {
             Note(
-                "Vos agents travaillent avec vos comptes Claude, Codex, OpenCode, Antigravity ou ACP."
+                "Connectez un compte IA pour vos agents, par exemple Claude, Codex, Grok Build ou Mistral Vibe."
             )
             SignalButton(
                 "Ajouter votre premier compte",
@@ -714,7 +715,7 @@ internal fun AccountRow(
             // Replaces the texts of the row: the mark alone names the coding agent on screen.
             contentDescription = "${account.name}, ${providerLabel(account.provider)}, $summary"
         },
-        leading = { ProviderBrand(account.provider, 40.dp) },
+        leading = { ProviderBrand(account.provider, 40.dp, account.engine) },
         subtitleColor = if (low) signal.warning else MaterialTheme.colorScheme.onSurfaceVariant,
         trailing = trailing,
         onClick = open,
@@ -747,6 +748,7 @@ private fun FirstMcp(add: () -> Unit) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun AddConnectionSheet(
+    vm: CairnViewModel,
     catalog: PluginCatalog?,
     addMcp: () -> Unit,
     addAccount: (String) -> Unit,
@@ -769,12 +771,7 @@ private fun AddConnectionSheet(
         ) {
             Text("Ajouter une connexion", style = MaterialTheme.typography.titleLarge)
             SignalSection("Comptes IA")
-            ProviderTiles(codingAgents.map { it.provider to it.subscription }) {
-                provider,
-                detail,
-                modifier ->
-                ProviderTile(provider, detail, false, true, modifier) { addAccount(provider) }
-            }
+            ConnectionCards(rememberAcpCatalog(vm), null, false, addAccount)
             SignalSection("Outils et services")
             SignalRow(
                 "Serveur MCP",

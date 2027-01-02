@@ -155,9 +155,18 @@ without source text or identifiers. The corresponding MCP operations are
 HTTP assertions for page loading, personal read state, both sides, batch
 delivery and retries, guide invalidation and stale drafts.
 
+## Direct connection cards (2027-01-02)
+
+Web and Android show approved Grok Build and Mistral Vibe profiles as named
+cards with editable suggested names. AWS Kiro remains disabled during
+qualification. Other ACP engines use the searchable catalog. Release details
+expand on demand. Connected accounts and model choices use the same engine
+marks. Android also shows the cards in the combined Add connection sheet.
+The installation catalog and credential boundaries are unchanged.
+
 ## Grok Build subscription (2027-01-02)
 
-On web and Android, choose Grok Build in Connections → ACP. The API key field
+On web and Android, choose Grok Build in Connections. The API key field
 disappears. Both clients show the xAI link and device code, follow sign-in,
 and reconnect the same account. Android opens the verification page in the
 system browser. Web opens a new tab. Both editors allow the subscription's
