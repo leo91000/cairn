@@ -167,7 +167,7 @@ const actions = computed<Command[]>(() => {
       label: 'Connections',
       hint: 'Accounts, plugins and MCP servers',
       icon: Plug,
-      keywords: 'codex claude opencode antigravity gemini google acp mistral vibe kiro accounts plugins mcp servers',
+      keywords: 'codex claude opencode antigravity gemini google acp mistral vibe kiro grok xai accounts plugins mcp servers',
       to: '/connections',
     },
     {

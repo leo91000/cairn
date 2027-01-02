@@ -508,7 +508,11 @@ internal fun NodesSection(
     val priorityLimit = agent.nodePriorities.size == MAX_AGENT_NODES
 
     val acp = agent.provider == ACP
-    if (acp) Note("ACP nécessite une VM Firecracker Linux x86-64.")
+    if (acp)
+        Note(
+            if (agent.grokBuild) "Grok Build fonctionne sur Linux x86-64 en VM ou en natif."
+            else "ACP nécessite une VM Firecracker Linux x86-64."
+        )
     SwitchRow(
         "Choix automatique · VM ou natif",
         "Peut utiliser un hôte natif, moins isolé qu’une VM",
@@ -524,7 +528,7 @@ internal fun NodesSection(
             "Exécution native sur l’hôte",
             if (native) "Isolation plus faible qu’une VM" else "Dans une VM Firecracker isolée.",
             native,
-            enabled = editable && (!acp || native),
+            enabled = editable && (!acp || agent.grokBuild || native),
             power = true,
             help =
                 "Partage le GPU et les outils de l’hôte, avec une isolation plus faible qu’une VM. Chaque machine doit aussi autoriser les personnes qui dirigent cet agent.",
@@ -740,7 +744,7 @@ internal fun SandboxSection(
     acp: Boolean = false,
     change: (String) -> Unit,
 ) {
-    if (acp) Note("ACP ne prend en charge que YOLO dans une VM Firecracker.")
+    if (acp) Note("ACP ne prend en charge que le mode YOLO.")
     SANDBOX_CHOICES.forEach { (key, label, effect) ->
         if (acp && key != "yolo") return@forEach
         val description =
@@ -1013,8 +1017,13 @@ internal fun EngineSection(
             else
                 "Machines autorisées avec cette cible · ${targets.joinToString { it.name }.ifBlank { "aucune confirmée" }}"
         )
-        if (agent.access.backend != VM_BACKEND)
-            TextButton(onClick = { open(AgentSection.Nodes) }) { Text("Choisir les machines VM") }
+        if (
+            agent.access.backend != VM_BACKEND &&
+                !(agent.grokBuild && agent.access.backend == NATIVE_BACKEND)
+        )
+            TextButton(onClick = { open(AgentSection.Nodes) }) {
+                Text(if (agent.grokBuild) "Choisir les machines" else "Choisir les machines VM")
+            }
         if (agent.access.sandbox != "yolo")
             TextButton(onClick = { open(AgentSection.Sandbox) }) {
                 Text("Vérifier le mode d’exécution")

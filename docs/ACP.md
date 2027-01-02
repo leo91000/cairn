@@ -3,10 +3,11 @@
 Use Connections → ACP to search the local catalog. Each entry identifies the
 publisher, distribution, license, release, SHA-256 and execution target. Searching
 does no network I/O. Only a signed-in installation owner can **Prepare and connect**
-with a provider API key. Use a distinct name for each connection.
+using the authentication method for that profile. Use a distinct name for each connection.
 
 | Pinned profile | Credential | Selected model | Reopen |
 | --- | --- | --- | --- |
+| [Grok Build 1.0.122](https://x.ai/build) | Grok account | Subscription default | ACP resume or load |
 | [Mistral Vibe 3.2.9](https://github.com/mistralai/mistral-vibe/releases/tag/v3.2.9) | Mistral API key | Mistral Large 4 | ACP resume or load |
 | [Kiro CLI 3.14.0](https://kiro.dev/docs/cli/authentication/) | Qualification only | Default, v2 engine | ACP new and load verified |
 
@@ -18,7 +19,34 @@ catalog entry nor its unprefixed version can authorize a run.
 Vibe refreshes its MCP descriptor cache before resuming so tool discovery uses
 the current grant. The CLI authenticates when the turn starts. Connecting checks the
 key's format and distribution integrity. It cannot verify an entitlement offline.
-There is no sign-in through a terminal or browser for these profiles.
+Vibe and local profiles use keys.
+
+## Grok subscription
+
+In Connections, add an ACP account, name it and search for Grok Build. Choose
+**Sign in to Grok**, open the xAI verification page and check the device code.
+The [official CLI](https://github.com/xai-org/grok-build/blob/main/crates/codegen/xai-grok-pager/docs/user-guide/02-authentication.md)
+handles login on the Linux x86-64 manager. It also runs on the selected node.
+Both must be able to download the pinned executable from x.ai. Access and usage
+limits depend on the signed-in account. Cairn does not display remaining Grok
+usage or fall back to an xAI API key.
+
+Choose the instance's `grok-build[default]` model for the CLI's default. Select
+**Firecracker** or **Native** explicitly on a Linux x86-64 node with YOLO access.
+Native execution requires the usual node grants and trusts the host. A process
+running as the same user can read the temporary access credential during a turn.
+Use only trusted projects and tools. The manager stores the login encrypted,
+renews it with `grok models` before launch when near expiry, and sends only the
+access credential and required metadata through the run broker. If the access
+credential expires during a long turn, check the last completed action before
+sending another message. Reconnect in Connections if renewal fails.
+
+For local qualification without an account, put the pinned gzip file in a
+directory and run `python3 -I scripts/tests/acp_loopback.py --grok DIRECTORY`.
+It verifies the digest and exercises a new and resumed session with a synthetic
+access credential, a loopback model server and two different MCP grants.
+
+## Other profiles
 
 Create an agent with **ACP**, an explicit instance/model, **Firecracker** and
 **YOLO**. Select a configured Linux x86-64 VM node. Ordinary turns can edit
@@ -29,7 +57,7 @@ access to a credential. Cairn provides scoped HTTP MCP servers through its
 gateway. The gateway checks grants on each call. A command MCP server with a
 tool allowlist prevents launch because ACP cannot enforce that selection.
 
-The profile does not qualify native administrator mode, sandboxed or Plan
+All profiles exclude sandboxed or Plan
 turns, side questions, steering, compaction, reasoning or speed controls,
 automatic fallback, or account switching. Queue a new message or stop the turn.
 Use a new conversation for another instance. A failed native session load
@@ -49,7 +77,7 @@ When the manager reports an ongoing download, retry Connect after it finishes.
 That background operation holds only the public distribution, never a key.
 
 To restrict releases, place an administrator-maintained JSON file at
-`DATA_DIR/acp-policy.json` on the manager. Without this file, the catalog lists Vibe and Kiro.
+`DATA_DIR/acp-policy.json` on the manager. Without this file, the catalog lists Grok Build, Vibe and Kiro.
 Kiro remains unavailable for connection. An empty allow list disables all built-ins. An invalid
 file fails closed. Replace the file atomically. The next launch and credential
 request recheck the policy. Removing a revision does not interrupt an already
@@ -57,7 +85,7 @@ running process.
 
 ```json
 {
-  "allow": ["vibe-3.2.9"],
+  "allow": ["vibe-3.2.9", "grok-1.0.122"],
   "local": []
 }
 ```
@@ -104,8 +132,8 @@ applicable. Use the complete opaque model ID from that instance in agent
 settings and set `reasoning` to `""`. The UUID prefix identifies the account
 and the suffix selects a native model. A message may select another model
 on that same account. Management grants do not authorize preparing programs,
-providing keys or reading the manifest. A delegated task can use an allowed
-ACP agent within its existing access. The VM's account lease, frozen revision
+starting subscription sign-in, providing keys or reading the manifest. A delegated task can use an allowed
+ACP agent within its existing access. The execution's account lease, frozen revision
 and current policy must agree.
 
 The transport reuses the turn receipts and stop protocol in

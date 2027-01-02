@@ -314,9 +314,14 @@ pub fn socket(home: &Path) -> PathBuf {
 pub(crate) mod tests;
 
 /// Credentials a broker response hands to a run, to redact from its output: Codex
-/// access tokens and Antigravity's Google access tokens.
+/// access tokens, Grok Build access tokens and Antigravity's Google access tokens.
 fn delivered_redactions(response: &serde_json::Value) -> Vec<String> {
     let mut values = super::codex::delivered_redactions(response);
     values.extend(super::antigravity::delivered_redactions(response));
+    if response["modelProvider"] == crate::coding_agent::catalog::GROK
+        && let Some(key) = response["key"].as_str()
+    {
+        values.push(key.to_owned());
+    }
     values
 }

@@ -217,7 +217,8 @@ _Avoid_: trash, trashed conversation
 
 **Coding agent**:
 The engine that performs an agent's work: Codex (OpenAI), Claude Code (Anthropic),
-OpenCode, or Antigravity (Google). Each agent chooses one, and a conversation can
+OpenCode, Antigravity (Google), or an ACP instance such as Grok Build. Each agent
+chooses one. An ACP conversation stays on its instance. Other conversations can
 switch from one message to the next. When a quota blocks the current request, the
 user can pick another coding agent with an available account to resume that same
 request with its history and files.
@@ -242,7 +243,7 @@ even when both values were identical.
 
 **Coding agent account**:
 A subscription connected to a coding agent (a ChatGPT account for Codex, a Claude
-account for Claude Code), an API key tied to a model provider for OpenCode (for
+account for Claude Code, or a Grok account for a Grok Build ACP instance), an API key tied to a model provider for OpenCode (for
 example OpenCode Zen), or, for Antigravity, a Gemini API key, Google Cloud
 credentials, or the owner's personal Google account (which Antigravity's terms
 forbid sharing among multiple people). Executions consume its usage. A coding

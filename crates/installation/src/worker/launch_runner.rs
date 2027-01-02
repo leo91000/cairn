@@ -848,9 +848,15 @@ impl Execution<'_> {
         let s = self.s;
         let adapter = self.provider.adapter();
         if self.provider == Provider::Acp
-            && (!workspace.isolated() || workspace.prepared["backend"] != "firecracker")
+            && (!workspace.isolated()
+                || !crate::coding_agent::catalog::supports_run(
+                    self.run,
+                    &workspace.prepared["backend"],
+                ))
         {
-            return Err(Error::bad("ACP requires a configured Firecracker node."));
+            return Err(Error::bad(
+                "This ACP profile requires a compatible configured node.",
+            ));
         }
         self.prepare_chat_inputs().await?;
         let mut run = crate::plugins::agents::with_instructions(s, self.run).await;

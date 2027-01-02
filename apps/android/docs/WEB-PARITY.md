@@ -155,7 +155,17 @@ without source text or identifiers. The corresponding MCP operations are
 HTTP assertions for page loading, personal read state, both sides, batch
 delivery and retries, guide invalidation and stale drafts.
 
-## ACP instances (2026-12-29)
+## Grok Build subscription (2027-01-02)
+
+On web and Android, choose Grok Build in Connections → ACP. The API key field
+disappears. Both clients show the xAI link and device code, follow sign-in,
+and reconnect the same account. Android opens the verification page in the
+system browser. Web opens a new tab. Both editors allow the subscription's
+default model on a Linux x86-64 native node or Firecracker VM with YOLO access.
+Use an explicit backend. Both clients report the existing account event with
+provider `acp` and authentication kind `oauth`.
+
+## ACP key instances (2026-12-29)
 
 On both platforms, owners can search Connections for the installation's approved ACP profiles.
 The built-in catalog offers Mistral Vibe for connection and lists Kiro for qualification.

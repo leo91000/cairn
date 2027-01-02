@@ -32,7 +32,12 @@ import UiSwitch from './UiSwitch.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
 // Per node: may the agent run there, and may it reserve the node exclusively.
-const props = defineProps<{ nodes: ExecutionNode[], agentId?: string, firecrackerOnly?: boolean }>()
+const props = defineProps<{
+  nodes: ExecutionNode[]
+  agentId?: string
+  firecrackerOnly?: boolean
+  explicitBackend?: boolean
+}>()
 const access = defineModel<AgentAccess>('access', { required: true })
 // Nodes the agent may reserve exclusively, a live grant kept beside `access`.
 const exclusiveNodes = defineModel<string[]>('exclusiveNodes', { required: true })
@@ -52,7 +57,7 @@ const query = ref('')
 const selectedOnly = ref(false)
 const unavailableOnly = ref(false)
 const backend = computed(() => backendOf(access.value))
-const backends = computed(() => backendOptions.map(option => ({ ...option, disabled: props.firecrackerOnly && option.value !== 'firecracker' })))
+const backends = computed(() => backendOptions.map(option => ({ ...option, disabled: (props.firecrackerOnly && option.value !== 'firecracker') || (props.explicitBackend && option.value === 'auto') })))
 // Automatic placement offers both execution kinds within the agent's grants.
 const available = computed(() => nodesFor(props.nodes, backend.value))
 const searchable = computed(() => available.value.length >= 8)

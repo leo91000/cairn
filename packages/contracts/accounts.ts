@@ -65,7 +65,7 @@ export const providers: Record<Provider, {
   acp: {
     label: 'ACP',
     vendor: 'Agent Client Protocol',
-    subscription: 'Catalog instance · API key',
+    subscription: 'Grok account or API key',
     connection: 'apiKey',
     requiresModel: true,
     ordered: false,

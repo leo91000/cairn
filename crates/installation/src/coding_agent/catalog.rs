@@ -57,8 +57,23 @@ const RELEASES: &[Release] = &[
         secret: "KIRO_API_KEY",
         models: &["default"],
     },
+    Release {
+        id: GROK,
+        profile: "grok",
+        publisher: "xAI Grok Build · Grok account sign-in",
+        license: "Apache-2.0 (first-party code)",
+        url: "https://x.ai/cli/grok-1.0.122-linux-x86_64.gz",
+        sha256: "9262e819e7f808cbadb291d89b26162dd05cbb2c70c7e8e1b0cb792c7219108d",
+        entry: "grok",
+        args: &["agent", "--no-leader", "--always-approve", "stdio"],
+        secret: "GROK_AUTH_PATH",
+        models: &[GROK_MODEL],
+    },
 ];
 
+pub(crate) const GROK: &str = "grok-1.0.122";
+// The reserved bracketed suffix cannot collide with a model from a local manifest.
+pub(crate) const GROK_MODEL: &str = "grok-build[default]";
 const QUALIFICATION_ONLY: &str = "qualification-only-";
 const KIRO: &str = "kiro-3.14.0";
 const TARGET: &str = "Linux x86-64 Firecracker · YOLO · ACP v1 · queue, stop, session load and MCP";
@@ -218,10 +233,18 @@ fn profiles_at(directory: &Path) -> Result<Vec<Profile>> {
                     r.models.iter().map(|m| (*m).to_owned()).collect(),
                 )
             };
+            let (format, capabilities) = if r.id == GROK {
+                (
+                    "gzip",
+                    "Linux x86-64 native or Firecracker · YOLO · subscription · default model",
+                )
+            } else {
+                ("ZIP", capabilities)
+            };
             entries.push(Profile {
                 id,
                 name: format!(
-                    "{} · {} · {} · ZIP from {} · SHA-256 {} · {capabilities}",
+                    "{} · {} · {} · {format} from {} · SHA-256 {} · {capabilities}",
                     r.publisher, r.id, r.license, r.url, r.sha256
                 ),
                 models,
@@ -360,13 +383,13 @@ async fn local_bytes(local: &Local) -> Result<Vec<u8>> {
 
 pub(crate) fn selection(model: &str) -> Result<(&str, &str)> {
     let (id, native) = model.split_once('/').ok_or_else(invalid_selection)?;
-    if crate::validation::uuid(id).is_err() || !valid_name(native) {
+    if crate::validation::uuid(id).is_err() || (native != GROK_MODEL && !valid_name(native)) {
         return Err(invalid_selection());
     }
     Ok((id, native))
 }
 
-pub(crate) fn validate_model(db: &crate::store::Db<'_>, model: &str) -> Result<()> {
+pub(crate) fn validate_model(db: &crate::store::Db<'_>, model: &str, agent: &Value) -> Result<()> {
     let (instance, native) = selection(model)?;
     let account = db
         .coding_account(instance)?
@@ -380,6 +403,9 @@ pub(crate) fn validate_model(db: &crate::store::Db<'_>, model: &str) -> Result<(
         .into_iter()
         .find(|p| Some(&p.id) == account.model_provider.as_ref() && !p.models.is_empty())
         .ok_or_else(denied)?;
+    if crate::service::policy(agent)["backend"] == "native" && profile.id != GROK {
+        return Err(Error::bad("Only Grok Build supports native ACP execution."));
+    }
     if !profile.models.iter().any(|m| m == native) {
         return Err(invalid_selection());
     }
@@ -398,9 +424,43 @@ pub(crate) struct Launch {
     pub model: String,
     pub models: Vec<String>,
     _bundle: tempfile::TempDir,
+    _auth: Option<tempfile::TempDir>,
+}
+
+/// Only Grok's pinned distribution runs on the manager, for login and renewal.
+pub(crate) async fn grok_program(s: &Service, dir: &Path) -> Result<PathBuf> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err(Error::unavailable(
+            "Grok Build requires a Linux x86-64 manager.",
+        ));
+    }
+    authorized(s, GROK).await?;
+    let r = release(GROK)?;
+    let bytes = archive(&s.config.data_dir.join("acp-archives"), r).await?;
+    let dir = dir.to_owned();
+    tokio::task::spawn_blocking(move || {
+        extract(bytes, &dir, r)?;
+        Ok(dir.join(r.entry))
+    })
+    .await
+    .map_err(|_| unavailable())?
 }
 
 fn extract(bytes: Vec<u8>, dir: &Path, r: &Release) -> Result<()> {
+    if r.id == GROK {
+        let mut input = flate2::read::GzDecoder::new(bytes.as_slice()).take((1 << 30) + 1);
+        let mut file = std::fs::File::create_new(dir.join(r.entry))?;
+        if std::io::copy(&mut input, &mut file)? > 1 << 30 {
+            return Err(unavailable());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
+        return Ok(());
+    }
+
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| unavailable())?;
     let mut remaining = 1_u64 << 30;
     for i in 0..zip.len() {
@@ -440,10 +500,20 @@ pub(crate) async fn prepare_launch(
     verified_launch(plan, home, credentials).await
 }
 
+pub(crate) fn supports_backend(revision: &Value, backend: &Value) -> bool {
+    backend == "firecracker" || (revision == GROK && backend == "native")
+}
+
+pub(crate) fn supports_run(run: &Value, backend: &Value) -> bool {
+    supports_backend(&run["snapshot"]["nativeConfiguration"]["revision"], backend)
+}
+
 async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Result<Launch> {
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) || plan["backend"] != "firecracker" {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        || !supports_backend(&plan["acpProfile"], &plan["backend"])
+    {
         return Err(Error::conflict(
-            "ACP requires a Linux x86-64 Firecracker guest.",
+            "This ACP profile requires a compatible Linux x86-64 node.",
         ));
     }
     let id = text(plan, "acpProfile");
@@ -459,6 +529,7 @@ async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Resu
         .prefix("launch-")
         .tempdir_in(home)?;
     let mut env = Environment::new();
+    let mut auth = None;
     let (profile, program, args, models) = if id.starts_with("local-") {
         let local: Local =
             serde_json::from_value(credentials["manifest"].clone()).map_err(|_| denied())?;
@@ -489,7 +560,34 @@ async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Resu
         tokio::task::spawn_blocking(move || extract(bytes, &dir, r))
             .await
             .map_err(|_| unavailable())??;
-        env.insert(r.secret.into(), key.into());
+        if r.id == GROK {
+            // The broker supplies only a short-lived access credential. Keep the
+            // CLI's auth file outside retained conversation and project state.
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("auth.json");
+            let scope = text(credentials, "scope");
+            let access = json!({
+                (scope): {
+                    "key": key,
+                    "auth_mode": "oidc",
+                    "create_time": credentials["created"],
+                    "expires_at": credentials["expires"],
+                    "user_id": credentials["user"],
+                    "oidc_issuer": "https://auth.x.ai",
+                }
+            });
+            crate::skills::atomic_write(&path, &serde_json::to_vec(&access)?).await?;
+            auth = Some(dir);
+            env.insert(r.secret.into(), path.to_string_lossy().into_owned());
+            // Only the manager can refresh. Leave room for a cold archive
+            // download between the broker handoff and session creation.
+            env.insert("GROK_AUTH_EARLY_INVALIDATION_SECS".into(), "30".into());
+            env.insert("GROK_DISABLE_AUTOUPDATER".into(), "1".into());
+            env.insert("GROK_TELEMETRY_ENABLED".into(), "false".into());
+            env.insert("GROK_TELEMETRY_TRACE_UPLOAD".into(), "false".into());
+        } else {
+            env.insert(r.secret.into(), key.into());
+        }
         let args = r.args.iter().map(|a| (*a).to_owned()).collect();
         let program = bundle.path().join(r.entry);
         (
@@ -499,6 +597,13 @@ async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Resu
             r.models.iter().map(|m| (*m).to_owned()).collect(),
         )
     };
+    // The catalog alias names Grok Build's subscription default, which
+    // the CLI resolves for the signed-in user.
+    let (model, models) = if id == GROK {
+        ("default", vec!["default".to_owned()])
+    } else {
+        (model, models)
+    };
     Ok(Launch {
         program: program.to_string_lossy().into_owned(),
         args,
@@ -507,6 +612,7 @@ async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Resu
         model: model.into(),
         models,
         _bundle: bundle,
+        _auth: auth,
     })
 }
 
@@ -514,7 +620,7 @@ async fn verified_launch(plan: &Value, home: &Path, credentials: &Value) -> Resu
 /// before the scheduler has a chance to reject an incompatible destination.
 pub(crate) fn compatible_node(run: &Value, node: &Value) -> bool {
     run["snapshot"]["agent"]["provider"] != "acp"
-        || (node["capabilities"]["backend"] == "firecracker"
+        || (supports_run(run, &node["capabilities"]["backend"])
             && node["capabilities"]["os"] == "linux"
             && node["capabilities"]["arch"] == "x86_64")
 }
@@ -540,6 +646,58 @@ mod tests {
         provider::Provider,
     };
 
+    #[test]
+    fn subscription_model_is_unambiguous_and_accepted_on_explicit_acp_messages_and_tasks() {
+        let model = format!("{}/{GROK_MODEL}", id());
+        assert!(!valid_name(GROK_MODEL));
+        assert!(valid_name("grok-build"));
+        assert_eq!(selection(&model).unwrap().1, GROK_MODEL);
+
+        let mut message: cairn_contracts::ChatMessageInput = serde_json::from_value(json!({
+            "id": id(),
+            "text": "Test",
+            "provider": "acp",
+            "model": model,
+        }))
+        .unwrap();
+        message.validate().unwrap();
+
+        let task: cairn_contracts::DelegateTaskInput = serde_json::from_value(json!({
+            "task": "Test",
+            "provider": "acp",
+            "model": model,
+        }))
+        .unwrap();
+        task.validate().unwrap();
+    }
+
+    #[test]
+    fn native_placement_requires_the_frozen_grok_revision_and_supported_machine() {
+        let mut run = json!({
+            "snapshot": {
+                "agent": {
+                    "provider": "acp",
+                    "model": format!("{}/grok-build[default]", id()),
+                    "access": { "backend": "native", "sandbox": "yolo" },
+                },
+                "nativeConfiguration": { "revision": GROK },
+            },
+        });
+        let mut node = json!({
+            "capabilities": { "backend": "native", "os": "linux", "arch": "x86_64" },
+        });
+        let adapter = Provider::Acp.adapter();
+        assert!(adapter.validate_agent(&run["snapshot"]["agent"]).is_ok());
+        assert!(compatible_node(&run, &node));
+        node["capabilities"]["arch"] = "arm64".into();
+        assert!(!compatible_node(&run, &node));
+        node["capabilities"]["arch"] = "x86_64".into();
+        for revision in ["local-grok", "vibe-3.2.9", ""] {
+            run["snapshot"]["nativeConfiguration"]["revision"] = revision.into();
+            assert!(!compatible_node(&run, &node));
+        }
+    }
+
     #[tokio::test]
     async fn policy_and_digest_precede_activation_and_every_launch() {
         let root = tempfile::tempdir().unwrap();
@@ -548,7 +706,8 @@ mod tests {
         let archive_dir = s.config.data_dir.join("acp-archives");
         let catalog = profiles(&s).await.unwrap();
         assert!(release("gemini-0.74.1").is_err());
-        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.len(), 3);
+        assert_eq!(catalog[2].id, GROK);
         assert_eq!(catalog[0].id, "vibe-3.2.9");
         assert!(catalog[1].id.starts_with(QUALIFICATION_ONLY));
         for id in [KIRO, &catalog[1].id] {
@@ -745,7 +904,7 @@ mod tests {
         s.accounts.release(&s, &lease).await.unwrap();
     }
 
-    /// The release ZIPs are never downloaded by the ordinary regression suite.
+    /// The release archives are never downloaded by the ordinary regression suite.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[tokio::test]
     #[ignore = "explicit local qualification of the pinned release archives"]
@@ -755,9 +914,24 @@ mod tests {
         for r in RELEASES {
             let root = tempfile::tempdir().unwrap();
             let account = id();
-            let plan = json!({"model":format!("{account}/{}",r.models[0]),"acpProfile":r.id,"backend":"firecracker"});
-            let credentials =
-                json!({"instance":account,"modelProvider":r.id,"key":"ksk_synthetic"});
+            let plan = json!({
+                "model": format!("{account}/{}", r.models[0]),
+                "acpProfile": r.id,
+                "backend": if r.id == GROK { "native" } else { "firecracker" },
+            });
+            let credentials = if r.id == GROK {
+                json!({
+                    "instance": account,
+                    "modelProvider": r.id,
+                    "key": "synthetic-access",
+                    "user": "fixture",
+                    "scope": "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828",
+                    "created": "2026-01-01T00:00:00Z",
+                    "expires": (chrono::Utc::now() + chrono::Duration::seconds(180)).to_rfc3339(),
+                })
+            } else {
+                json!({"instance":account,"modelProvider":r.id,"key":"ksk_synthetic"})
+            };
             let launch = verified_launch(&plan, root.path(), &credentials)
                 .await
                 .unwrap();
@@ -804,6 +978,13 @@ mod tests {
                 println!("Vibe confirmed its bundled model {}", launch.model);
             }
             child.kill().await.unwrap();
+            if r.id == GROK {
+                let auth = PathBuf::from(&launch.env[r.secret]);
+                assert!(!auth.starts_with(root.path()));
+                assert!(auth.is_file());
+                drop(launch);
+                assert!(!auth.exists());
+            }
             println!(
                 "{} verified archive, ACP v1, HTTP MCP, load capability and session creation",
                 r.id

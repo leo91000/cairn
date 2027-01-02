@@ -16,10 +16,12 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, Weak},
 };
 
-/// Coding agents whose runs receive credentials that change during the run: Codex
-/// rotates its tokens and Antigravity renews Google access tokens.
-fn observed(provider: Provider) -> bool {
-    matches!(provider, Provider::Codex | Provider::Antigravity)
+/// Runs that can receive rotated credentials from the broker.
+fn observed(lease: &Lease) -> bool {
+    matches!(lease.provider, Provider::Codex | Provider::Antigravity)
+        || (lease.provider == Provider::Acp
+            && crate::coding_agent::catalog::selection(&lease.model)
+                .is_ok_and(|(_, model)| model == crate::coding_agent::catalog::GROK_MODEL))
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -92,7 +94,7 @@ struct State {
 impl Scope {
     fn check(&self, state: &State, lease: &Lease) -> Result<()> {
         if !state.active
-            || !observed(lease.provider)
+            || !observed(lease)
             || lease.account_id != self.account
             || lease.run_id != self.run
             || lease.home != self.home
@@ -284,12 +286,12 @@ impl super::Accounts {
         attempt: &str,
         history: History,
     ) -> Result<Option<Observation>> {
-        if !observed(lease.provider) {
+        if !observed(lease) {
             return Ok(None);
         }
         let current = self.lease(s, &lease.run_id).await?;
         if current.is_none_or(|current| {
-            !observed(current.provider)
+            !observed(&current)
                 || current.account_id != lease.account_id
                 || current.home != lease.home
         }) {

@@ -311,7 +311,11 @@ pub(crate) fn resolve_fallback(
 pub(crate) fn validate_profile(db: &Db<'_>, agent: &Agent) -> Result<()> {
     let provider = Provider::from(agent.settings.provider);
     if provider == Provider::Acp {
-        crate::coding_agent::catalog::validate_model(db, &agent.settings.model)?;
+        crate::coding_agent::catalog::validate_model(
+            db,
+            &agent.settings.model,
+            &serde_json::to_value(agent)?,
+        )?;
     }
     let mut value = record(db, provider, None)?.value;
     let mut own = record(db, provider, Some(agent.id))?;

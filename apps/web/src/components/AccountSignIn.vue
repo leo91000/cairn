@@ -16,6 +16,7 @@ import {
   credentialsProject,
   googleAccount,
   googleCloudKey,
+  grokBuild,
 } from '../accounts'
 import { api, notify } from '../api'
 import {
@@ -80,7 +81,8 @@ const choices = computed(() => offersChoice.value
       { id: googleAccount, name: 'Google account', description: 'For your own use only' },
     ]
   : [])
-const usesKey = computed(() => connectsWithKey(chosen.value, offersChoice.value ? modelProvider.value : null))
+const grok = computed(() => acp.value && modelProvider.value === grokBuild)
+const usesKey = computed(() => connectsWithKey(chosen.value, offersChoice.value || acp.value ? modelProvider.value : null))
 const usesCredentials = computed(() => offersChoice.value && modelProvider.value === 'google-cloud')
 const signsInWithGoogle = computed(() => chosen.value === 'antigravity' && modelProvider.value === googleAccount)
 const credentialsHelp = 'Service account or authorized-user JSON, with a project and region.\n\nThe credentials are encrypted on your installation and used only for Antigravity runs. Antigravity doesn’t report usage.'
@@ -127,6 +129,8 @@ const title = computed(() => {
 
   if (flow.value.state === 'failed')
     return 'Let’s try that again'
+  if (flow.value.provider === 'acp')
+    return 'Connect your Grok account'
   return `Connect your ${flow.value.provider === 'antigravity' ? 'Google account' : providers[flow.value.provider].subscription}`
 })
 // The vendor whose page signs in and shows the authorization code to paste.
@@ -242,7 +246,7 @@ async function add() {
     }
   }
   else {
-    started.value = (await props.accounts.add(chosen.value, accountName))?.accountId
+    started.value = (await props.accounts.add(chosen.value, accountName, grok.value ? grokBuild : null))?.accountId
   }
 }
 
@@ -427,7 +431,7 @@ async function close() {
             Encrypted, for Antigravity only.
           </p>
         </template>
-        <template v-else-if="usesKey">
+        <template v-else-if="usesKey || acp">
           <UiAlert v-if="providerError && !offersChoice">
             {{ providerError }}
           </UiAlert>
@@ -436,7 +440,7 @@ async function close() {
               ACP catalog
             </legend>
             <p class="text-xs text-muted">
-              Linux x86-64 Firecracker VMs only, with YOLO access. Search checks the installation’s catalog without downloading software.
+              Use YOLO access on Linux x86-64. Grok Build supports native machines and Firecracker VMs. Other profiles require a VM. Search checks the installation’s catalog without downloading software.
             </p>
             <input
               v-if="!account"
@@ -482,7 +486,10 @@ async function close() {
               <option v-for="item in keyProviders" :key="item.id" :value="item.id">{{ item.name }}</option>
             </select>
           </label>
-          <div class="relative min-w-0">
+          <p v-if="grok" class="text-sm text-muted">
+            Sign in with a device code to use your Grok subscription. Your plan’s usage limits apply.
+          </p>
+          <div v-else class="relative min-w-0">
             <label class="gap-1.5 text-sm text-ink">
               API key
               <input
@@ -498,10 +505,10 @@ async function close() {
             </label>
             <UiHelp corner about="API key" :text="keyHelp" />
           </div>
-          <p v-if="acp" class="text-xs text-muted">
+          <p v-if="acp && !grok" class="text-xs text-muted">
             The selected engine receives this instance’s key during runs. Connect only an engine you trust.
           </p>
-          <p v-else class="text-xs text-muted">
+          <p v-else-if="!grok" class="text-xs text-muted">
             Encrypted, for this provider only. Your plan and balance with it still apply.
           </p>
         </template>
@@ -515,7 +522,10 @@ async function close() {
           </div>
         </template>
         <UiButton type="submit" variant="primary" :disabled="!canSubmit">
-          <template v-if="acp && !account">
+          <template v-if="grok">
+            Sign in to Grok
+          </template>
+          <template v-else-if="acp && !account">
             {{ busy ? 'Preparing instance…' : 'Prepare and connect instance' }}
           </template>
           <template v-else-if="usesCredentials">
@@ -546,7 +556,7 @@ async function close() {
 
       <template v-else>
         <ol class="grid gap-1" aria-live="polite">
-          <template v-if="flow.provider === 'codex'">
+          <template v-if="flow.provider === 'codex' || flow.provider === 'acp'">
             <li class="flex gap-3">
               <span class="step-number" :class="flow.code ? 'done' : 'current'"><Icon v-if="flow.code" :name="Check" :size="14" /><Icon
                 v-else
@@ -555,14 +565,14 @@ async function close() {
                 class="animate-spin motion-reduce:animate-none"
               /></span>
               <p class="pt-1 text-sm font-semibold">
-                {{ flow.code ? 'Code ready' : 'Getting a secure code from Codex…' }}
+                {{ flow.code ? 'Code ready' : flow.provider === 'acp' ? 'Getting a secure code from Grok…' : 'Getting a secure code from Codex…' }}
               </p>
             </li>
             <li class="flex gap-3">
               <span class="step-number" :class="flow.code && flow.phase !== 'verifying' ? 'current' : flow.phase === 'verifying' ? 'done' : ''">2</span>
               <div class="min-w-0 flex-1 pt-1">
                 <p class="text-sm font-semibold">
-                  Enter this code on OpenAI
+                  {{ flow.provider === 'acp' ? 'Confirm this code on xAI' : 'Enter this code on OpenAI' }}
                 </p>
                 <template v-if="flow.code && flow.phase !== 'verifying'">
                   <div class="mt-2.5 flex items-center justify-between gap-3 rounded-2xl border border-line bg-inset px-4 py-3">

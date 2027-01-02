@@ -66,7 +66,7 @@ private val AllSettingsSearchEntries =
             icon = CairnIcons.Bolt,
             ownerOnly = true,
             keywords =
-                "connexions quota comptes fournisseurs claude codex opencode antigravity acp gemini vibe kiro",
+                "connexions quota comptes fournisseurs claude codex opencode antigravity acp gemini vibe kiro grok xai",
         ),
         SettingsSearchEntry(
             title = "Plugins",

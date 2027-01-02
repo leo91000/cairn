@@ -9,6 +9,7 @@ pub mod antigravity;
 pub mod broker;
 pub mod claude;
 pub mod codex;
+mod grok;
 pub(crate) mod lenient;
 pub mod opencode;
 pub(crate) mod output_redactions;
@@ -924,7 +925,7 @@ impl Accounts {
     pub async fn access(&self, s: &Service, lease: &Lease, request: &Value) -> Result<Value> {
         // Antigravity can update account status when Google rejects the refresh grant.
         // Check the lease and record that result under the normal account lock.
-        let _guard = if lease.provider == Provider::Antigravity {
+        let _guard = if matches!(lease.provider, Provider::Antigravity | Provider::Acp) {
             Some(self.lock(&lease.account_id).await)
         } else {
             None
@@ -1162,6 +1163,11 @@ impl Accounts {
         self.initialize(s).await?;
         // Distribution I/O must never hold up admissions for other engines.
         if provider == Provider::Acp {
+            if model_provider == crate::coding_agent::catalog::GROK {
+                return Err(Error::bad(
+                    "Connect Grok Build by signing in with your Grok account.",
+                ));
+            }
             crate::coding_agent::catalog::authorized(s, model_provider)
                 .await?
                 .prepare(s)

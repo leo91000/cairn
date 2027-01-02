@@ -317,7 +317,9 @@ const grantedInstances = computed(() => grants.value.grants.map(item => pluginIn
 
 const provider = computed(() => codingAgents[draft.value.provider] ?? codingAgents.codex)
 const acp = computed(() => draft.value.provider === 'acp')
-const acpTargets = computed(() => nodesFor(nodes.value, 'firecracker')
+const grok = computed(() => acp.value && draft.value.model.endsWith('/grok-build[default]'))
+const acpBackendAllowed = computed(() => backend.value === 'firecracker' || (grok.value && backend.value === 'native'))
+const acpTargets = computed(() => nodesFor(nodes.value, grok.value && backend.value === 'native' ? 'native' : 'firecracker')
   .filter(node => (access.value.nodes === null || access.value.nodes.includes(node.id))
     && node.capabilities.os === 'linux' && node.capabilities.arch === 'x86_64')
   .map(node => nodeName(node, node.id)))
@@ -336,7 +338,7 @@ const detailHelp = computed(() => {
 })
 const modelHelp = computed(() => {
   if (acp.value)
-    return 'An ACP model selects one instance from Connections. That instance supplies the engine version and API key. Existing conversations keep their original instance.'
+    return 'An ACP model selects one instance from Connections. That instance supplies the engine version and credentials. Existing conversations keep their original instance.'
   const account = `Uses the shared ${provider.value.label} account pool from Connections. Choosing a model grants no permission.`
   return isNew.value ? account : `${account}\n\nNative configuration: context, native features and advanced options. Installation defaults apply until personalized.`
 })
@@ -800,10 +802,10 @@ function validate() {
   if (acp.value) {
     if (!draft.value.model)
       errors.model = 'Choose an ACP instance and model.'
-    if (backend.value !== 'firecracker')
-      errors.nodes = 'Choose Firecracker VM and grant access to a Linux x86-64 machine for ACP.'
+    if (!acpBackendAllowed.value)
+      errors.nodes = grok.value ? 'Choose a Linux x86-64 native machine or Firecracker VM.' : 'Choose Firecracker VM and grant access to a Linux x86-64 machine for ACP.'
     if (access.value.sandbox !== 'yolo')
-      errors.sandbox = 'ACP only supports YOLO access in an isolated VM.'
+      errors.sandbox = 'ACP only supports YOLO access.'
   }
 
   fieldErrors.value = errors
@@ -1639,7 +1641,8 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
               v-model:exclusive-nodes="draft.exclusiveNodes"
               v-model:node-priorities="draft.nodePriorities"
               :nodes="nodes"
-              :firecracker-only="acp"
+              :firecracker-only="acp && !grok"
+              :explicit-backend="acp"
               :agent-id="agent?.id"
             />
           </template>
@@ -1765,7 +1768,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                 :default-speed="agent?.codingAgentDefaults?.[draft.provider]?.speed || ''"
               />
               <div v-if="acp" class="grid gap-1 text-[13px] text-muted">
-                <p>ACP requires YOLO access in a Linux x86-64 Firecracker VM. The selected engine controls its own tools inside the VM.</p>
+                <p v-if="grok">
+                  Grok Build requires YOLO access on a Linux x86-64 native machine or Firecracker VM.
+                </p>
+                <p v-else>
+                  ACP requires YOLO access in a Linux x86-64 Firecracker VM. The selected engine controls its own tools inside the VM.
+                </p>
                 <p v-if="nodesError">
                   Machine compatibility unavailable.
                 </p>
@@ -1773,12 +1781,12 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                   Authorized machines reporting this target: {{ acpTargets.join(', ') || 'None confirmed' }}.
                 </p>
                 <button
-                  v-if="backend !== 'firecracker'"
+                  v-if="!acpBackendAllowed"
                   type="button"
                   class="justify-self-start font-semibold text-accent"
                   @click="open('nodes')"
                 >
-                  Choose Firecracker VM and machines
+                  {{ grok ? 'Choose machines' : 'Choose Firecracker VM and machines' }}
                 </button>
                 <button
                   v-if="access.sandbox !== 'yolo'"

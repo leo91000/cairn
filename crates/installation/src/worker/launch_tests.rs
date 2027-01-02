@@ -3535,6 +3535,11 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
         let mut agent = fixture["snapshot"]["agent"].clone();
         agent["id"] = crate::config::id().into();
         agent["provider"] = serde_json::to_value(provider).unwrap();
+        if provider == Provider::Acp {
+            let model = crate::coding_agent::catalog::GROK_MODEL;
+            agent["model"] = format!("{}/{model}", crate::config::id()).into();
+            agent["access"]["sandbox"] = "yolo".into();
+        }
         agent["access"]["backend"] = "native".into();
         agent["access"]["browser"] = true.into();
         agent["access"]["nodes"] = json!([node]);
@@ -3597,13 +3602,24 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
             turn: crate::config::id(),
             ..fixture.execution(&service, &checkpoint, &mut run, root.path().into())
         };
-        let offered = async || {
-            let path = nodes::workspace::runner_plan_path(&service, &runner);
-            let plan = nodes::workspace::read_runner_plan(&path).await.unwrap();
-            plan["chat"]
-                .to_string()
-                .contains(r#""CAIRN_BROWSER_GPU":"1""#)
-        };
+        let offered =
+            async || {
+                let path = nodes::workspace::runner_plan_path(&service, &runner);
+                let plan = nodes::workspace::read_runner_plan(&path).await.unwrap();
+                if provider == Provider::Acp {
+                    let servers = plan["chat"]["acpMcp"].as_array().unwrap();
+                    let browser = servers
+                        .iter()
+                        .find(|server| server["name"] == "cairn_browser")
+                        .unwrap();
+                    return browser["env"].as_array().unwrap().iter().any(|entry| {
+                        entry["name"] == "CAIRN_BROWSER_GPU" && entry["value"] == "1"
+                    });
+                }
+                plan["chat"]
+                    .to_string()
+                    .contains(r#""CAIRN_BROWSER_GPU":"1""#)
+            };
 
         let placement = json!({
             "nodeId": node, "nativeMode": { "mode": "protected", "generation": null },
@@ -3620,14 +3636,7 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
             .write_runner_plan(&workspace, &runner, &placement, None, chat.clone(), &launch)
             .await
             .unwrap();
-        // ACP only supports VM placement. Even a synthetic native plan must
-        // not advertise the host GPU through its MCP browser configuration.
-        let supports_native = provider != Provider::Acp;
-        assert_eq!(
-            offered().await,
-            supports_native && !disabled,
-            "first turn of {provider:?}"
-        );
+        assert_eq!(offered().await, !disabled, "first turn of {provider:?}");
 
         // A later turn reuses the environment and follows the switch as it is now.
         service
@@ -3657,11 +3666,7 @@ async fn a_native_turn_offers_the_graphics_card_of_the_node_it_was_placed_on() {
             )
             .await
             .unwrap_err();
-        assert_eq!(
-            offered().await,
-            supports_native && disabled,
-            "retained turn of {provider:?}"
-        );
+        assert_eq!(offered().await, disabled, "retained turn of {provider:?}");
     }
     service.shutdown.cancel();
 }

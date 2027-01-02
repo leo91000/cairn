@@ -79,11 +79,15 @@ export const brands: Record<Provider, {
 /** The model provider of an Antigravity account signed in with a Google account. */
 export const googleAccount = 'google'
 
+export const grokBuild = 'grok-1.0.122'
+
 /** Shown beside the Google account choice: what Google's Antigravity terms still limit. */
 export const antigravityTermsNotice = 'Google’s Antigravity terms let Cairn run Antigravity with your own Google account. Keep the account to yourself: the terms forbid sharing one account’s access between several people.'
 
 /** How an account connects: a provider key or credentials, or a sign-in on the vendor's page. */
 export function connectsWithKey(provider: Provider, modelProvider: string | null | undefined) {
+  if (provider === 'acp')
+    return modelProvider != null && modelProvider !== grokBuild
   const { connection } = providers[provider]
   if (connection === 'choice')
     return !!modelProvider && modelProvider !== googleAccount
@@ -299,11 +303,11 @@ export function useAccounts() {
         throw new Error(result.message)
       apply(result.overview)
     }),
-    add: (provider: Provider, name: string) => action(async () => {
+    add: (provider: Provider, name: string, modelProvider: string | null = null) => action(async () => {
       const result = await connectCodingAgentAccount(api, {
         provider,
         name,
-        modelProvider: null,
+        modelProvider,
         apiKey: null,
       })
       if (result.kind === 'signIn') {

@@ -79,7 +79,9 @@ pub(crate) fn prospective(
     agent: &Value,
     origin: &Origin,
 ) -> Result<Value> {
-    if run["snapshot"]["agent"]["provider"] == "acp" && backend(agent) != "firecracker" {
+    if run["snapshot"]["agent"]["provider"] == "acp"
+        && !crate::coding_agent::catalog::supports_run(run, &json!(backend(agent)))
+    {
         return Err(Error::conflict(
             "An ACP conversation must stay in a Firecracker microVM.",
         ));
