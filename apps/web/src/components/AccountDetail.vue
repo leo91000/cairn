@@ -12,6 +12,7 @@ import {
 import { generalWindows, providers, remainingPercent } from '../../../../packages/contracts/accounts'
 import { reconnectLabel, resetLabel } from '../accounts'
 import { api } from '../api'
+import { engineFor } from '../engine-cards'
 import {
   Minus,
   Plus,
@@ -61,6 +62,7 @@ const others = computed(() => (props.account.usage?.windows ?? []).filter(window
 const paused = computed(() => props.account.status === 'paused')
 const busy = computed(() => props.accounts.busy.value)
 const running = computed(() => props.account.activeChatIds)
+const engine = computed(() => props.account.provider === 'acp' ? engineFor(props.account.modelProvider) : undefined)
 const provider = computed(() => providers[props.account.provider])
 watch(() => props.account.name, value => (name.value = value))
 watch(() => running.value.join(), async () => {
@@ -151,8 +153,8 @@ const note = computed(() => {
         <span class="min-w-0">
           <span class="block truncate font-heading text-[19px] leading-tight font-extrabold tracking-[-0.02em]">{{ account.name }}</span>
           <span class="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs font-normal text-muted">
-            <ProviderMark :provider="account.provider" :size="15" />
-            <span class="truncate">{{ provider.label }}<template v-if="account.modelProviderName || account.email"> · {{ account.modelProviderName || account.email }}</template><template v-if="account.plan"> · {{ account.plan }}</template></span>
+            <ProviderMark :provider="account.provider" :engine="engine" :size="15" />
+            <span class="truncate">{{ engine?.label ?? provider.label }}<template v-if="account.provider !== 'acp' && (account.modelProviderName || account.email)"> · {{ account.modelProviderName || account.email }}</template><template v-if="account.plan"> · {{ account.plan }}</template></span>
           </span>
           <span v-if="account.status !== 'ready'" class="mt-2 flex"><AccountBadge :account="account" /></span>
         </span>
@@ -164,12 +166,12 @@ const note = computed(() => {
       </div>
 
       <section v-if="account.provider === 'acp'" class="border-b border-line px-6.5 py-5 phone:px-5">
-        <h3 class="mb-2 text-sm! font-bold!">
-          ACP instance
-        </h3>
-        <p class="text-sm wrap-anywhere">
+        <details :key="account.id" class="text-sm wrap-anywhere">
+          <summary class="cursor-pointer font-semibold">
+            Technical details
+          </summary>
           {{ account.modelProviderName || account.modelProvider }}
-        </p>
+        </details>
         <p class="mt-2 text-xs text-muted">
           To change the engine or version, add another instance and select it in the agent’s model settings. Existing conversations stay on this instance.
         </p>

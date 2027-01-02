@@ -16,9 +16,9 @@ import {
   credentialsProject,
   googleAccount,
   googleCloudKey,
-  grokBuild,
 } from '../accounts'
 import { api, notify } from '../api'
+import { engineFor, engines, grokBuild } from '../engine-cards'
 import {
   ArrowUpRight,
   Check,
@@ -44,7 +44,6 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ close: [] }>()
 const chosen = ref<Provider>(props.provider ?? 'codex')
-const name = ref(props.account?.name ?? '')
 const apiKey = ref('')
 // Only key and credential accounts open this sheet to reconnect; sign-in accounts reconnect directly.
 const modelProvider = ref(props.account?.modelProvider ?? 'opencode')
@@ -53,12 +52,95 @@ const providerError = ref('')
 const loadingProviders = ref(false)
 const acp = computed(() => chosen.value === 'acp')
 const search = ref('')
-const profiles = computed(() => {
-  if (props.account)
-    return keyProviders.value.filter(item => item.id === props.account?.modelProvider)
-  const words = search.value.trim().toLowerCase().split(/\s+/)
-  return keyProviders.value.filter(item => words.every(word => [item.id, item.name].some(value => value.toLowerCase().includes(word))))
+const catalog = ref<ApiKeyProvider[]>([])
+const catalogError = ref('')
+const loadingCatalog = ref(false)
+
+async function loadCatalog() {
+  loadingCatalog.value = true
+  catalogError.value = ''
+  try {
+    const result = await listCodingAgentAccountProviders(api, { provider: 'acp' })
+    if (result.kind === 'unsupported')
+      throw new Error(result.message)
+    catalog.value = result.providers
+  }
+  catch (error) {
+    catalogError.value = (error as Error).message || 'Try again.'
+  }
+  finally {
+    loadingCatalog.value = false
+  }
+}
+
+if (props.form && (!props.account || acp.value))
+  void loadCatalog()
+
+const cards = computed(() => [
+  ...(Object.keys(providers) as Provider[]).filter(key => key !== 'acp').map(key => ({
+    key,
+    ...providers[key],
+    engine: undefined,
+    disabled: false,
+  })),
+  ...engines.filter(engine => catalog.value.some(item => item.id === engine.id)).map(engine => ({
+    key: 'acp' as const,
+    ...engine,
+    engine,
+    disabled: engine.id.startsWith('qualification-only-'),
+  })),
+  {
+    key: 'acp' as const,
+    label: 'Other ACP engine',
+    subscription: 'Custom configuration',
+    engine: undefined,
+    disabled: false,
+  },
+])
+
+const direct = computed(() => acp.value ? engineFor(modelProvider.value) : undefined)
+const editedName = ref<string>()
+const name = computed({
+  get() {
+    if (props.account)
+      return props.account.name
+    if (editedName.value !== undefined)
+      return editedName.value
+    const label = direct.value?.label
+    if (!label)
+      return ''
+
+    const used = new Set(props.accounts.accounts.value.filter(item => item.provider === 'acp').map(item => item.name.toLowerCase()))
+    let candidate: string = label
+    for (let n = 2; used.has(candidate.toLowerCase()); n++)
+      candidate = `${label} ${n}`
+    return candidate
+  },
+  set(value: string) {
+    editedName.value = value
+  },
 })
+
+function choose(provider: Provider, id?: string) {
+  if (chosen.value === provider && direct.value?.id === id)
+    return
+  chosen.value = provider
+  if (provider === 'acp') {
+    search.value = ''
+    modelProvider.value = id ?? ''
+  }
+}
+
+const profiles = computed(() => {
+  if (props.account || direct.value)
+    return catalog.value.filter(item => item.id === modelProvider.value)
+  const words = search.value.trim().toLowerCase().split(/\s+/)
+  return catalog.value.filter(item => !engineFor(item.id) && words.every(word => [item.id, item.name].some(value => value.toLowerCase().includes(word))))
+})
+
+function profileName(item: ApiKeyProvider) {
+  return item.name.includes(' · manifest ') ? `${item.name.split(' · manifest ')[0]} · ${item.id.replace(/^local-/, '').slice(0, 12)}` : item.name
+}
 
 function qualificationOnly(item: ApiKeyProvider) {
   return item.id.startsWith('qualification-only-')
@@ -118,6 +200,8 @@ const busy = computed(() => props.accounts.busy.value)
 const canSubmit = computed(() => {
   if (busy.value || (acp.value && (!profile.value || !name.value.trim())))
     return false
+  if (acp.value)
+    return grok.value || keyReady.value
   return !usesKey.value || (!loadingProviders.value && keyProviders.value.length > 0 && keyReady.value)
 })
 const title = computed(() => {
@@ -139,11 +223,12 @@ watch(chosen, async (value, previous, onCleanup) => {
   pendingFile = undefined
   apiKey.value = ''
   search.value = ''
-  if (value === 'acp' || previous === 'acp')
-    modelProvider.value = props.account?.modelProvider ?? ''
+  if (previous === 'acp')
+    modelProvider.value = ''
   providerError.value = ''
   keyProviders.value = []
-  if (providers[value].connection === 'oauth')
+  loadingProviders.value = false
+  if (value === 'acp' || providers[value].connection === 'oauth')
     return
   let current = true
   onCleanup(() => {
@@ -158,7 +243,7 @@ watch(chosen, async (value, previous, onCleanup) => {
     if (current) {
       keyProviders.value = values
       const signsIn = providers[value].connection === 'choice' && modelProvider.value === googleAccount
-      if (value !== 'acp' && !signsIn && !values.some(item => item.id === modelProvider.value))
+      if (!signsIn && !values.some(item => item.id === modelProvider.value))
         modelProvider.value = values[0]?.id ?? ''
     }
   }
@@ -318,30 +403,36 @@ async function close() {
       <form v-if="!flow" class="grid gap-5" @submit.prevent="add">
         <div
           v-if="!account"
-          class="grid grid-cols-2 gap-2.5 phone:grid-cols-1"
+          class="grid grid-cols-2 gap-2.5"
           role="radiogroup"
           aria-label="Coding agent"
         >
           <button
-            v-for="(item, key) in providers"
-            :key="key"
+            v-for="item in cards"
+            :key="item.engine?.id ?? item.key"
             type="button"
             role="radio"
-            :aria-checked="chosen === key"
-            :disabled="busy"
-            class="flex items-center gap-3 rounded-2xl border px-3 py-3 text-left transition-[border-color,background,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
-            :class="chosen === key ? brands[key].chosen : 'border-line hover:bg-hover/40'"
-            @click="chosen = key"
+            :aria-checked="chosen === item.key && direct?.id === item.engine?.id"
+            :disabled="busy || item.disabled"
+            class="disabled:opacity-60 flex items-center gap-3 phone:flex-col phone:gap-1.5 phone:text-center rounded-2xl border px-3 py-3 text-left transition-[border-color,background,box-shadow] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+            :class="chosen === item.key && direct?.id === item.engine?.id ? brands[item.key].chosen : 'border-line hover:bg-hover/40'"
+            @click="choose(item.key, item.engine?.id)"
           >
-            <ProviderMark :provider="key" :size="32" />
+            <ProviderMark :provider="item.key" :engine="item.engine" :size="32" />
             <span class="min-w-0">
-              <span class="block text-sm leading-tight font-semibold">{{ item.label }}</span>
+              <span class="block text-sm leading-tight font-semibold wrap-anywhere">{{ item.label }}</span>
               <span class="text-2xs text-muted">{{ item.subscription }}</span>
             </span>
           </button>
         </div>
+        <UiAlert v-if="catalogError">
+          Could not load the ACP catalog. {{ catalogError }}
+          <UiButton type="button" size="small" @click="loadCatalog">
+            Retry
+          </UiButton>
+        </UiAlert>
         <label class="gap-1.5 text-sm text-ink">
-          {{ acp ? 'Instance name' : 'Name' }}
+          {{ acp && !direct ? 'Instance name' : 'Name' }}
           <input
             v-model="name"
             maxlength="100"
@@ -436,29 +527,26 @@ async function close() {
             {{ providerError }}
           </UiAlert>
           <fieldset v-if="acp" class="grid min-w-0 gap-2">
-            <legend class="mb-1.5 text-sm font-semibold">
+            <legend v-if="!direct && !account" class="mb-1.5 text-sm font-semibold">
               ACP catalog
             </legend>
-            <p class="text-xs text-muted">
-              Use YOLO access on Linux x86-64. Grok Build supports native machines and Firecracker VMs. Other profiles require a VM. Search checks the installation’s catalog without downloading software.
-            </p>
             <input
-              v-if="!account"
+              v-if="!account && !direct"
               v-model="search"
               type="search"
               aria-label="Search ACP catalog"
               placeholder="Search by engine, publisher or version"
               autocomplete="off"
-              :disabled="busy || loadingProviders"
+              :disabled="busy || loadingCatalog"
               @keydown.enter.prevent
             >
-            <p v-if="loadingProviders" class="text-xs text-muted" role="status">
+            <p v-if="loadingCatalog" class="text-xs text-muted" role="status">
               Loading catalog…
             </p>
-            <p v-else-if="!providerError && !profiles.length" class="text-xs text-muted" role="status">
-              {{ account ? 'The saved profile is unavailable. Restore the same version to replace its key.' : search.trim() ? 'No matching profiles.' : 'No approved profiles are available.' }}
+            <p v-else-if="!catalogError && !profiles.length" class="text-xs text-muted" role="status">
+              {{ account ? 'The saved profile is unavailable. Restore the same version to replace its key.' : search.trim() ? 'No matching profiles.' : 'No other ACP engines are approved on this installation.' }}
             </p>
-            <div v-else class="grid max-h-60 gap-2 overflow-auto">
+            <div v-else-if="!account && !direct" class="grid max-h-60 gap-2 overflow-auto">
               <label
                 v-for="item in profiles"
                 :key="item.id"
@@ -475,10 +563,23 @@ async function close() {
                 >
                 <span class="wrap-anywhere">
                   <strong v-if="qualificationOnly(item)" class="block text-muted">Unavailable for connection</strong>
-                  {{ item.name }}
+                  {{ profileName(item) }}
                 </span>
               </label>
             </div>
+            <template v-if="profile">
+              <p class="text-xs text-muted">
+                {{ grok ? 'Native or Firecracker on Linux x86-64 with YOLO access.' : 'Firecracker VM on Linux x86-64 with YOLO access only.' }}
+              </p>
+              <details :key="profile.id" class="min-w-0 text-xs text-muted">
+                <summary class="cursor-pointer">
+                  Technical details
+                </summary>
+                <p class="mt-2 wrap-anywhere">
+                  {{ profile.name }}
+                </p>
+              </details>
+            </template>
           </fieldset>
           <label v-else-if="!offersChoice" class="gap-1.5 text-sm text-ink">
             Model provider

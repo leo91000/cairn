@@ -75,6 +75,8 @@ class AccountsJourneyTest {
                                     "/api/account/session" -> beaconAccountFixture("fixture")
                                     "/api/installations/fixture/api/accounts" ->
                                         """{"accounts":[${server.accounts.joinToString(",")}],"signIn":${server.signIn}}"""
+                                    "/api/installations/fixture/api/accounts/providers/acp" ->
+                                        """{"kind":"available","providers":[{"id":"$GROK_BUILD","name":"xAI Grok Build · Grok account sign-in"}]}"""
                                     "/api/installations/fixture/api/chats" ->
                                         """[{"id":"chat-1","status":"running","title":"Revue des dépendances","agentName":"Agent principal"}]"""
                                     "/api/installations/fixture/api/overview" -> "{}"
@@ -368,12 +370,13 @@ class AccountsJourneyTest {
             }
             compose.onNode(add).performClick()
             waitTag("add-connection")
+            waitText("Grok Build")
             server.signIn = elsewhere
             waitForAnotherRead(server)
             compose.onNodeWithTag("add-connection").assertExists()
             compose.onNodeWithTag("account-sign-in").assertDoesNotExist()
 
-            compose.onNodeWithText("Serveur MCP").performClick()
+            compose.onNodeWithText("Serveur MCP").performScrollTo().performClick()
             waitTag("mcp-add-sheet")
             waitForAnotherRead(server)
             compose.onNodeWithTag("mcp-add-sheet").assertExists()
@@ -558,8 +561,11 @@ class AccountsJourneyTest {
             assertEquals("antigravity", saved["provider"]?.jsonPrimitive?.content)
             assertEquals("gemini", saved["modelProvider"]?.jsonPrimitive?.content)
             assertEquals("synthetic-android-gemini-key", saved["apiKey"]?.jsonPrimitive?.content)
-            // The providers endpoint is not needed: Antigravity's connection kinds are fixed.
-            assertTrue(server.requests.none { it.first.contains("/providers/") })
+            // Only the card grid reads the ACP catalog. Antigravity's connection kinds are fixed.
+            assertEquals(
+                listOf("GET /api/installations/fixture/api/accounts/providers/acp"),
+                server.requests.map { it.first }.filter { it.contains("/providers/") },
+            )
             waitForSignInDismissal()
             waitText("Usage non consulté")
             compose.onNode(hasContentDescription("Gemini, ", substring = true)).performClick()

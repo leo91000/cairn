@@ -8,6 +8,7 @@ import {
   remainingPercent,
 } from '../../../../packages/contracts/accounts'
 import { resetLabel, windowName } from '../accounts'
+import { engineFor } from '../engine-cards'
 import { ChevronRight } from '../icons'
 import AccountBadge from './AccountBadge.vue'
 import Icon from './Icon.vue'
@@ -18,6 +19,8 @@ import UsageBar from './UsageBar.vue'
 const props = defineProps<{ account: Account, selected?: boolean }>()
 defineEmits<{ open: [] }>()
 const id = useId()
+const engine = computed(() => props.account.provider === 'acp' ? engineFor(props.account.modelProvider) : undefined)
+const subtitle = computed(() => engine.value?.label ?? props.account.email ?? props.account.modelProviderName?.split(' · manifest ')[0])
 const geminiWindows = computed(() => {
   const windows = props.account.antigravityQuota?.windows ?? []
   const periods = { '5-hour window · Gemini Models': '5 h', 'Weekly · Gemini Models': 'Week' }
@@ -104,16 +107,16 @@ const note = computed(() => {
     type="button"
     class="account-row group grid w-full grid-cols-[minmax(0,1.1fr)_minmax(0,2fr)_auto_1rem] items-center gap-x-6 gap-y-3 px-5 py-4 text-left transition-colors hover:bg-hover/40 focus-visible:-outline-offset-2 focus-visible:outline-2 focus-visible:outline-accent @max-[740px]:grid-cols-[minmax(0,1fr)_auto] @max-[740px]:gap-x-3 @max-[740px]:px-4"
     :class="{ 'bg-soft/40': selected }"
-    :aria-label="`${account.name}, ${account.email ?? account.modelProviderName ?? 'not signed in'}`"
+    :aria-label="`${account.name}, ${subtitle ?? 'not signed in'}`"
     :aria-describedby="description"
     @click="$emit('open')"
   >
     <span class="flex min-w-0 items-center gap-3.5">
-      <ProviderMark :provider="account.provider" :class="{ 'opacity-55 grayscale': paused }" />
+      <ProviderMark :provider="account.provider" :engine="engine" :class="{ 'opacity-55 grayscale': paused }" />
       <span class="min-w-0 leading-snug">
         <span class="block truncate text-[14px] font-semibold">{{ account.name }}</span>
-        <span :id="`${id}-provider`" class="block truncate text-[13px] text-muted">{{ providers[account.provider].label }}<template v-if="account.plan"> · {{ account.plan }}</template></span>
-        <span class="block truncate text-xs text-muted">{{ account.email ?? account.modelProviderName ?? 'Not signed in' }}</span>
+        <span :id="`${id}-provider`" class="block truncate text-[13px] text-muted">{{ engine?.label ?? providers[account.provider].label }}<template v-if="account.plan"> · {{ account.plan }}</template></span>
+        <span v-if="!engine || account.email" class="block truncate text-xs text-muted">{{ engine ? account.email : subtitle ?? 'Not signed in' }}</span>
       </span>
     </span>
     <span v-if="windows.length" class="grid min-w-0 gap-x-6 gap-y-1.5 @max-[740px]:order-last @max-[740px]:col-span-2 @max-[740px]:gap-x-4" :class="windows.length > 1 ? 'grid-cols-2' : 'grid-cols-1'">

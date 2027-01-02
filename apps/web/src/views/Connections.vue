@@ -369,7 +369,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
             />
           </div>
           <p v-else-if="group.provider === 'acp'" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
-            Each ACP instance has its own credentials and models. Sign in to Grok Build here with your Grok account. Runs stay on the selected instance.
+            Each connection has its own credentials and models. Conversations stay on the selected account.
           </p>
           <p v-else-if="group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
             New {{ providers[group.provider].label }} runs prefer the available account with the most capacity left.
@@ -410,7 +410,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
         </section>
       </div>
       <p v-else-if="!missing.length && !accounts.readError.value" class="rounded-[20px] border border-dashed border-control px-5 py-6 text-[13.5px] text-muted">
-        No account yet. Connect Claude, Codex, OpenCode, Antigravity or an ACP instance.
+        No account yet. Connect a coding agent such as Claude Code, Codex, Grok Build or Mistral Vibe.
       </p>
     </div>
   </section>

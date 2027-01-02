@@ -83,6 +83,58 @@ abstract class ModelPickerCases {
         )
 
     @Test
+    fun connectedGrokShortcutSelectsTheExactAccount() {
+        var provider by mutableStateOf("codex")
+        var model by mutableStateOf("")
+        val grok =
+            CodingAgentModel(
+                model = "work/grok-build[default]",
+                displayName = "Work · grok-build[default]",
+                description = "xAI Grok Build · Grok account sign-in",
+            )
+        val acp =
+            ModelCatalog(
+                connected = true,
+                models =
+                    listOf(
+                        grok,
+                        grok.copy(
+                            model = "personal/grok-build[default]",
+                            displayName = "Personal · grok-build[default]",
+                        ),
+                    ),
+            )
+        compose.setContent {
+            CairnTheme {
+                SurfaceForTest {
+                    ModelPicker(
+                        if (provider == ACP) acp else catalog,
+                        model,
+                        "",
+                        provider = provider,
+                        field = true,
+                        catalogs = mapOf(ACP to acp),
+                        changeProvider = { provider = it },
+                        refreshCatalog = { if (it == ACP) acp else catalog },
+                        searchCatalog = { acp },
+                    ) { next, _ ->
+                        model = next
+                    }
+                }
+            }
+        }
+        compose.onNodeWithTag("model-picker").performClick()
+        compose
+            .onNode(hasText("Grok Build") and hasText("Personal"))
+            .performScrollTo()
+            .performClick()
+        compose.runOnIdle {
+            assertEquals(ACP, provider)
+            assertEquals("personal/grok-build[default]", model)
+        }
+    }
+
+    @Test
     fun acpAgentRequiresSelectingAnInstanceEvenWithALoadedCatalog() {
         var model by mutableStateOf("")
         compose.setContent {

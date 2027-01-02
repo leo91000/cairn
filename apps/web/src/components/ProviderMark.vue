@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import type { Provider } from '../../../../packages/contracts/accounts'
+import type { Engine } from '../engine-cards'
 import { brands } from '../accounts'
+import EngineMark from './EngineMark.vue'
 import Icon from './Icon.vue'
 
-withDefaults(defineProps<{ provider: Provider, size?: number }>(), { size: 38 })
+withDefaults(defineProps<{ provider: Provider, engine?: Engine, size?: number }>(), { size: 38 })
 </script>
 
 <template>
@@ -13,6 +15,7 @@ withDefaults(defineProps<{ provider: Provider, size?: number }>(), { size: 38 })
     :style="{ width: `${size}px`, height: `${size}px` }"
     aria-hidden="true"
   >
-    <Icon :name="brands[provider].icon" :size="Math.round(size * 0.5)" />
+    <EngineMark v-if="engine" :engine="engine" :size="Math.round(size * 0.6)" />
+    <Icon v-else :name="brands[provider].icon" :size="Math.round(size * 0.5)" />
   </span>
 </template>

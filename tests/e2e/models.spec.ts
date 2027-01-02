@@ -39,6 +39,30 @@ async function sendRunningTurn(page: Page, workspace: Workspace, prompt: string)
   return chatId
 }
 
+test('connected Grok cards select the exact account without opening ACP', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const catalog = {
+    connected: true,
+    checkedAt: Date.now(),
+    stale: false,
+    error: '',
+  }
+  const models = ['Work', 'Personal'].map((name, index) => ({
+    model: `e7fe8bd2-52fc-4ed1-bf96-ef58d79bd90${index}/grok-build[default]`,
+    displayName: `${name} · grok-build[default]`,
+    description: 'xAI Grok Build · Grok account sign-in',
+    hidden: false,
+    serviceTiers: [],
+  }))
+  await page.route('**/acp/model-availability', route => route.fulfill({ json: catalog }))
+  await page.route('**/acp/models', route => route.fulfill({ json: { ...catalog, models } }))
+  const { picker, menu } = await openAgentModelEditor(page, workspace, 'Grok account')
+  await picker.click()
+  await menu.getByRole('button', { name: 'Grok Build Personal' }).click()
+  await expect(menu.getByRole('radio', { name: models[1].displayName })).toHaveAttribute('aria-checked', 'true')
+  await expect(picker).toHaveAccessibleName(/Grok Build · Personal/)
+})
+
 test('selects live models and supported reasoning for agents and queued chat turns', async ({ page, workspace }, testInfo) => {
   test.setTimeout(60000)
   const { picker, menu } = await openAgentModelEditor(page, workspace, 'Model explorer')

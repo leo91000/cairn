@@ -22,6 +22,51 @@ async function signIn(page: import('@playwright/test').Page) {
   await authenticateWorkspace(page)
 }
 
+test('approved engines have direct cards on a phone', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: 'Add an account' })
+  await dialog.getByRole('radio', { name: /^Grok Build/ }).click()
+  await expect(dialog.getByRole('radio', { name: /^AWS Kiro/ })).toBeDisabled()
+  await expect(dialog.getByRole('radio', { name: /^Mistral Vibe/ })).toBeVisible()
+  await expect(dialog.getByRole('button', { name: 'Sign in to Grok' })).toBeEnabled()
+  await expect(dialog.getByText(/SHA-256/)).toBeHidden()
+  await page.screenshot({ path: testInfo.outputPath('engine-cards-mobile.png'), animations: 'disabled' })
+})
+
+test('the account chooser can retry a missing catalog and suggests an unused ACP name', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const accounts = ['GROK BUILD', 'Grok Build 2'].map((name, index) => ({
+    id: randomUUID(),
+    provider: 'acp',
+    modelProvider: index ? 'grok-1.0.122' : 'vibe-3.2.9',
+    name,
+    enabled: !!index,
+    state: 'ready',
+    status: index ? 'next' : 'paused',
+    activeChatIds: [],
+    createdAt: Date.now(),
+  }))
+  const providers = [{ id: 'grok-1.0.122', name: 'xAI Grok Build · subscription' }]
+  await page.route('**/api/accounts', route => route.fulfill({ json: { accounts, signIn: null } }))
+  await page.route('**/api/accounts/providers/acp', route => route.fulfill({ json: { kind: 'available', providers } }))
+  await page.route('**/api/accounts/providers/acp', route => route.fulfill({ json: { kind: 'unsupported', message: 'Unavailable' } }), { times: 1 })
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByRole('radio', { name: /^Codex/ })).toBeChecked()
+  await expect(dialog.getByText(/Could not load the ACP catalog/)).toBeVisible()
+  await dialog.getByRole('button', { name: 'Retry' }).click()
+  await dialog.getByRole('radio', { name: /^Grok Build/ }).click()
+  const name = dialog.getByLabel('Name', { exact: true })
+  await expect(name).toHaveValue('Grok Build 3')
+  await name.fill('Personal')
+  await dialog.getByRole('radio', { name: /^Codex/ }).click()
+  await expect(name).toHaveValue('Personal')
+})
+
 test('Grok Build connects an ACP instance by device code without an API key', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const modelProvider = 'grok-1.0.122'
@@ -48,12 +93,18 @@ test('Grok Build connects an ACP instance by device code without an API key', as
   await signIn(page)
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const dialog = page.getByRole('dialog')
-  await dialog.getByRole('radio', { name: /^ACP/ }).click()
-  await dialog.getByRole('radio', { name: /xAI Grok Build/ }).check()
+  await dialog.getByRole('radio', { name: /^Grok Build/ }).click()
+  await expect(dialog.getByRole('searchbox')).toHaveCount(0)
+  await expect(dialog.getByText('Native or Firecracker', { exact: false })).toBeVisible()
+  await expect(dialog.getByRole('radio', { name: /Mistral Vibe/ })).toHaveCount(0)
   await expect(dialog.getByLabel('API key', { exact: true })).toHaveCount(0)
   const connect = dialog.getByRole('button', { name: 'Sign in to Grok' })
+  await expect(connect).toBeEnabled()
+  const name = dialog.getByLabel('Name', { exact: true })
+  await expect(name).toHaveValue('Grok Build')
+  await name.clear()
   await expect(connect).toBeDisabled()
-  await dialog.getByLabel('Instance name').fill('Personal')
+  await name.fill('Personal')
   await connect.click()
   await expect(dialog.getByText('Confirm this code on xAI')).toBeVisible()
   await expect(dialog.getByLabel('Verification code', { exact: true })).toHaveText(challenge.code)
@@ -70,7 +121,7 @@ test('ACP preparation needs an explicit catalog choice and changing profile clea
   await useRelayForHttpMocks(page)
   const digest = 'a'.repeat(64)
   let providers = [
-    { id: `local-${digest}`, name: `Local · Example · v1 · Linux x86-64 · SHA-256 ${digest}` },
+    { id: `local-${digest}`, name: `Local · Example v1 · manifest local-${digest} · Linux x86-64 · SHA-256 ${digest}` },
     { id: 'vibe-3.2.9', name: `Mistral Vibe · vibe-3.2.9 · Apache-2.0 · ZIP from https://example.test/vibe-3.2.9.zip · SHA-256 ${digest} · Linux x86-64 Firecracker · YOLO` },
     { id: 'qualification-only-kiro-3.14.0', name: 'AWS Kiro CLI · 3.14.0 · Tool discovery not qualified' },
   ]
@@ -99,27 +150,39 @@ test('ACP preparation needs an explicit catalog choice and changing profile clea
   await signIn(page)
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Add an account' })
-  await dialog.getByRole('radio', { name: /^ACP/ }).click()
+  await dialog.getByRole('radio', { name: /^Other ACP engine/ }).click()
   await dialog.getByLabel('Instance name').fill('Review')
   const search = dialog.getByRole('searchbox', { name: 'Search ACP catalog' })
   const key = dialog.getByLabel('API key', { exact: true })
   const connect = dialog.getByRole('button', { name: 'Prepare and connect instance' })
   await expect(key).toBeDisabled()
   await expect(connect).toBeDisabled()
+  await expect(dialog.getByRole('radio', { name: /^AWS Kiro/ })).toBeDisabled()
   await search.fill('Kiro')
-  await expect(dialog.getByRole('radio', { name: /Unavailable for connection.*Kiro/ })).toBeDisabled()
+  await expect(dialog.getByText('No matching profiles.')).toBeVisible()
   await expect(key).toBeDisabled()
   await expect(connect).toBeDisabled()
   await search.clear()
   await dialog.getByRole('radio', { name: /Local · Example/ }).check()
-  await expect(dialog.getByText(/Local · Example/)).toContainText(digest)
-  expect(await dialog.getByText(/Local · Example/).evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+  await dialog.getByText('Technical details').click()
+  const details = dialog.locator('details')
+  await expect(details).toContainText(digest)
+  expect(await details.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
   await key.fill('synthetic-local')
   await search.fill('Mistral 3.2.9')
   await expect(dialog.getByRole('radio', { name: /Local · Example/ })).toHaveCount(0)
   await expect(key).toHaveValue('')
   await expect(key).toBeDisabled()
-  await dialog.getByRole('radio', { name: /Vibe/ }).check()
+  await dialog.getByRole('radio', { name: /^Mistral Vibe/ }).click()
+  await expect(search).toHaveCount(0)
+  await expect(dialog.getByLabel('Name', { exact: true })).toHaveValue('Review')
+  await expect(dialog.getByText(/ZIP from/)).toBeHidden()
+  await dialog.getByText('Technical details').click()
+  await expect(dialog.getByText(/ZIP from/)).toBeVisible()
+  await key.fill('discard')
+  await dialog.getByRole('radio', { name: /^Other ACP engine/ }).click()
+  await expect(key).toHaveValue('')
+  await dialog.getByRole('radio', { name: /^Mistral Vibe/ }).click()
   await key.fill('synthetic-vibe')
   expect(submissions).toEqual([])
   await connect.click()
@@ -174,16 +237,17 @@ isolatedWorkspaceTest('ACP connects a local profile and pins the chosen instance
   await signIn(page)
   await page.getByRole('button', { name: 'Add account', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: 'Add an account' })
-  await dialog.getByRole('radio', { name: /^ACP/ }).click()
+  await dialog.getByRole('radio', { name: /^Other ACP engine/ }).click()
   await dialog.getByLabel('Instance name').fill('Review')
   const revisions = dialog.getByRole('radio', { name: /LocalFixture 1\.0\.0/ })
   await expect(revisions).toHaveCount(2)
   const { providers } = await workspace.api('/api/accounts/providers/acp')
   expect(providers[0].id).not.toBe(providers[1].id)
   for (const { id } of providers)
-    await expect(dialog.getByRole('radio', { name: new RegExp(id) })).toHaveCount(1)
+    await expect(dialog.getByRole('radio', { name: new RegExp(id.replace('local-', '').slice(0, 12)) })).toHaveCount(1)
   await expect(dialog).not.toContainText('private-test-region')
   await revisions.first().check()
+  await dialog.getByText('Technical details').click()
   await expect(dialog).toContainText(sha256)
   await expect(dialog.getByRole('radio', { name: /Mistral Vibe|Kiro CLI/ })).toHaveCount(0)
   await dialog.getByLabel('API key', { exact: true }).fill('synthetic-review-key')

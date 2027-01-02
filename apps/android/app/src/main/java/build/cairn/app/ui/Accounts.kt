@@ -128,14 +128,19 @@ internal fun antigravityQuotaLabel(label: String): String =
 private fun count(n: Int, unit: String) = "$n $unit${if (n > 1) "s" else ""}"
 
 @Composable
-internal fun ProviderBrand(provider: String, size: Dp = 34.dp) {
+internal fun ProviderBrand(provider: String, size: Dp = 34.dp, engine: Engine? = null) {
     Box(
         Modifier.size(size)
             .clip(RoundedCornerShape(size * 0.3f))
             .background(if (provider == "claude") ClaudeTint else signal.ink),
         contentAlignment = Alignment.Center,
     ) {
-        ProviderMark(provider, size * 0.5f, if (provider == "claude") Color.White else signal.onInk)
+        ProviderMark(
+            provider,
+            size * 0.5f,
+            if (provider == "claude") Color.White else signal.onInk,
+            engine,
+        )
     }
 }
 
@@ -213,7 +218,9 @@ internal fun accountSummary(account: Account): String {
             status,
             left,
             "$running en cours".takeIf { running > 0 },
-            account.email ?: account.modelProviderName,
+            account.engine?.label
+                ?: account.email
+                ?: account.modelProviderName?.substringBefore(" · manifest "),
         )
         .joinToString(" · ")
 }
@@ -313,13 +320,13 @@ internal fun AccountPage(
         Modifier.testTag("account-page"),
         subtitle =
             listOfNotNull(
-                    providerLabel(account.provider),
+                    account.engine?.label ?: providerLabel(account.provider),
                     accountStatusLabel(account),
                     account.plan,
-                    account.email ?: account.modelProviderName,
+                    account.email ?: account.modelProviderName.takeIf { account.provider != ACP },
                 )
                 .joinToString(" · "),
-        leading = { ProviderBrand(account.provider, 32.dp) },
+        leading = { ProviderBrand(account.provider, 32.dp, account.engine) },
         action = {
             AccountMenu(
                 reconnectLabel(account),
@@ -337,6 +344,7 @@ internal fun AccountPage(
             )
         },
     ) {
+        if (account.provider == ACP) account.modelProviderName?.let { EngineDetails(it) }
         if (account.needsOwner()) {
             Text(
                 account.error.ifBlank {
@@ -706,29 +714,25 @@ private val ApiKeyProvider.qualificationOnly: Boolean
     get() = id.startsWith("qualification-only-")
 
 private val ApiKeyProvider.acpLabel: String
-    get() = if (qualificationOnly) "$name · En qualification, connexion indisponible" else name
+    get() =
+        when {
+            qualificationOnly -> "$name · En qualification, connexion indisponible"
+            name.contains(" · manifest ") ->
+                name.substringBefore(" · manifest ") + " · " + id.removePrefix("local-").take(12)
+            else -> name
+        }
 
 /** Only offers profiles from the installation. Changing a key keeps the exact profile. */
 @Composable
 private fun AcpProfilePicker(
     profiles: List<ApiKeyProvider>,
     selected: String,
-    replacing: Boolean,
     busy: Boolean,
-    loading: Boolean,
     choose: (String) -> Unit,
 ) {
-    if (loading) {
-        LinearProgressIndicator(Modifier.fillMaxWidth())
-        return
-    }
     val current = profiles.find { it.id == selected }
-    if (replacing) {
-        Note(current?.acpLabel ?: "Ce profil ACP n’est plus autorisé. La clé reste inchangée.")
-        return
-    }
     if (profiles.isEmpty()) {
-        Note("Aucun moteur ACP autorisé sur cette installation.")
+        Note("Aucun autre moteur ACP autorisé sur cette installation.")
         return
     }
     var query by remember { mutableStateOf("") }
@@ -766,7 +770,6 @@ private fun AcpProfilePicker(
             }
         }
     }
-    Note(ACP_COMPATIBILITY)
 }
 
 /**
@@ -781,15 +784,29 @@ internal fun AccountSignInSheet(
     signIn: AccountSignIn?,
     initialProvider: String?,
     account: Account? = null,
+    acpNames: List<String> = emptyList(),
     changed: suspend () -> Unit,
     close: () -> Unit,
 ) {
-    var provider by remember { mutableStateOf(initialProvider ?: "codex") }
-    var name by remember { mutableStateOf(account?.name.orEmpty()) }
-    var apiKey by remember(provider) { mutableStateOf("") }
+    val catalog =
+        if (
+            signIn?.state != "pending" &&
+                signIn?.state != "failed" &&
+                (account == null || account.provider == ACP)
+        )
+            rememberAcpCatalog(vm)
+        else AcpCatalog()
+    var card by remember { mutableStateOf(account?.engine?.id ?: initialProvider ?: "codex") }
+    val direct = profileEngine(card)
+    val provider = if (direct != null) ACP else card
+    var editedName by remember { mutableStateOf<String?>(null) }
+    val name = account?.name ?: editedName ?: direct?.suggestName(acpNames).orEmpty()
+    var apiKey by remember(card) { mutableStateOf("") }
     var modelProvider by
-        remember(provider) {
-            mutableStateOf(account?.modelProvider ?: if (provider == ACP) "" else "opencode")
+        remember(card) {
+            mutableStateOf(
+                account?.modelProvider ?: direct?.id ?: if (provider == ACP) "" else "opencode"
+            )
         }
     var keyProviders by remember(provider) { mutableStateOf<List<ApiKeyProvider>>(emptyList()) }
     var providerError by remember(provider) { mutableStateOf("") }
@@ -806,7 +823,9 @@ internal fun AccountSignInSheet(
     val googleCloud = antigravity && modelProvider == GOOGLE_CLOUD
     val grok = acp && modelProvider == GROK_BUILD
     val usesKey = agent.apiKeys && !grok && !(antigravity && modelProvider == GOOGLE_ACCOUNT)
-    val acpApproved = acp && keyProviders.any { it.id == modelProvider && !it.qualificationOnly }
+    val profile =
+        if (acp) catalog.profiles.find { it.id == modelProvider && !it.qualificationOnly } else null
+    val acpApproved = profile != null
     val keyReady =
         when {
             googleCloud ->
@@ -822,8 +841,8 @@ internal fun AccountSignInSheet(
     LaunchedEffect(provider) {
         if (antigravity && antigravityConnections.none { it.first == modelProvider })
             modelProvider = GEMINI_KEY
-        loadingProviders = agent.apiKeys && !antigravity
-        if (agent.apiKeys && !antigravity) {
+        loadingProviders = agent.apiKeys && !antigravity && !acp
+        if (loadingProviders) {
             try {
                 keyProviders =
                     withContext(Dispatchers.IO) {
@@ -837,7 +856,7 @@ internal fun AccountSignInSheet(
                             is AccountProvidersOutput.B -> error(result.message)
                         }
                     }
-                if (!acp && keyProviders.none { it.id == modelProvider })
+                if (keyProviders.none { it.id == modelProvider })
                     modelProvider = keyProviders.firstOrNull()?.id.orEmpty()
             } catch (e: CancellationException) {
                 throw e
@@ -891,7 +910,7 @@ internal fun AccountSignInSheet(
                     style = MaterialTheme.typography.headlineSmall,
                 )
                 // The choices below already name what Antigravity accepts.
-                if (flow == null && !antigravity)
+                if (flow == null && !antigravity && direct == null)
                     Text(
                         if (acp)
                             "Chaque instance ACP associe un moteur à un compte ou à une clé API."
@@ -903,25 +922,11 @@ internal fun AccountSignInSheet(
             }
             when {
                 flow == null -> {
-                    if (account == null)
-                        ProviderTiles(codingAgents.map { it.provider to it.subscription }) {
-                            value,
-                            detail,
-                            modifier ->
-                            ProviderTile(
-                                value,
-                                detail,
-                                provider == value,
-                                !state.busy,
-                                modifier,
-                            ) {
-                                provider = value
-                            }
-                        }
+                    if (account == null) ConnectionCards(catalog, card, state.busy) { card = it }
                     OutlinedTextField(
                         value = name,
-                        onValueChange = { name = it.take(100) },
-                        label = { Text(if (acp) "Nom de l’instance" else "Nom") },
+                        onValueChange = { editedName = it.take(100) },
+                        label = { Text(if (acp && direct == null) "Nom de l’instance" else "Nom") },
                         placeholder = { Text("ex. Travail") },
                         singleLine = true,
                         enabled = !state.busy && account == null,
@@ -967,15 +972,31 @@ internal fun AccountSignInSheet(
                         if (providerError.isNotBlank())
                             Text(providerError, color = MaterialTheme.colorScheme.error)
                         if (acp) {
-                            AcpProfilePicker(
-                                keyProviders,
-                                modelProvider,
-                                account != null,
-                                state.busy,
-                                loadingProviders,
-                            ) {
-                                modelProvider = it
-                                apiKey = ""
+                            when {
+                                catalog.failed -> if (account != null) CatalogFailure(catalog)
+                                catalog.loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                                account != null || direct != null ->
+                                    if (profile == null)
+                                        Note(
+                                            "Ce profil n’est plus autorisé. La connexion reste inchangée."
+                                        )
+                                else ->
+                                    AcpProfilePicker(
+                                        catalog.profiles.filter { profileEngine(it.id) == null },
+                                        modelProvider,
+                                        state.busy,
+                                    ) {
+                                        modelProvider = it
+                                        apiKey = ""
+                                    }
+                            }
+                            if (profile != null) {
+                                Note(
+                                    if (grok)
+                                        "Linux x86-64 en mode YOLO sur machine native ou VM Firecracker."
+                                    else "VM Firecracker Linux x86-64 en mode YOLO uniquement."
+                                )
+                                EngineDetails(profile.name)
                             }
                         } else
                             ExposedDropdownMenuBox(
