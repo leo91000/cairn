@@ -142,6 +142,15 @@ retried as described below, and the retry shows the same error. The conversation
 may not name a stop that the node decides itself, such as an expired lease or a
 full disk. The node keeps that reason in its own logs.
 
+On Linux, when systemd does not confirm the workload unit within 30 seconds, this
+error also gives the unit's last state and the CPU time it used. It says so when
+systemd did not answer a last request made then. If a request fails or exceeds its
+own 25 seconds earlier, the error is that failure instead. In both cases the node's
+log adds whether systemd answered the last request, the user, system and throttled
+CPU time, and the number of mounts. Throttling includes the quota that all attempts
+share. Until systemd executes the workload, CPU time goes into building the unit's
+sandbox.
+
 After fencing a startup interruption, an unsent first message can retry on the same run and workspace
 without a saved provider session. The usual [retry budget](adr/0063-bounded-agent-error-recovery.md)
 allows five retries with delays of 5, 10, 20, 40 and 80 seconds plus jitter,
