@@ -784,6 +784,7 @@ internal fun AccountSignInSheet(
     signIn: AccountSignIn?,
     initialProvider: String?,
     account: Account? = null,
+    acpNames: List<String> = emptyList(),
     changed: suspend () -> Unit,
     close: () -> Unit,
 ) {
@@ -798,8 +799,8 @@ internal fun AccountSignInSheet(
     var card by remember { mutableStateOf(account?.engine?.id ?: initialProvider ?: "codex") }
     val direct = profileEngine(card)
     val provider = if (direct != null) ACP else card
-    var name by remember { mutableStateOf(account?.name ?: direct?.label.orEmpty()) }
-    var editedName by remember { mutableStateOf(false) }
+    var editedName by remember { mutableStateOf<String?>(null) }
+    val name = account?.name ?: editedName ?: direct?.suggestName(acpNames).orEmpty()
     var apiKey by remember(card) { mutableStateOf("") }
     var modelProvider by
         remember(card) {
@@ -921,17 +922,10 @@ internal fun AccountSignInSheet(
             }
             when {
                 flow == null -> {
-                    if (account == null)
-                        ConnectionCards(catalog, card, state.busy) { next ->
-                            card = next
-                            if (!editedName) name = profileEngine(next)?.label.orEmpty()
-                        }
+                    if (account == null) ConnectionCards(catalog, card, state.busy) { card = it }
                     OutlinedTextField(
                         value = name,
-                        onValueChange = {
-                            name = it.take(100)
-                            editedName = true
-                        },
+                        onValueChange = { editedName = it.take(100) },
                         label = { Text(if (acp && direct == null) "Nom de l’instance" else "Nom") },
                         placeholder = { Text("ex. Travail") },
                         singleLine = true,
@@ -979,8 +973,7 @@ internal fun AccountSignInSheet(
                             Text(providerError, color = MaterialTheme.colorScheme.error)
                         if (acp) {
                             when {
-                                catalog.error.isNotBlank() ->
-                                    Text(catalog.error, color = MaterialTheme.colorScheme.error)
+                                catalog.failed -> if (account != null) CatalogFailure(catalog)
                                 catalog.loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
                                 account != null || direct != null ->
                                     if (profile == null)

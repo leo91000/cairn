@@ -8,6 +8,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.*
 import okhttp3.mockwebserver.*
@@ -17,6 +18,7 @@ import org.junit.Assert.*
 internal fun ComposeContentTestRule.connectAcp(subscription: Boolean = false) {
     val challenge =
         """{"accountId":"fixture","provider":"acp","state":"pending","phase":"authorizing","url":"https://accounts.x.ai/device","code":"DEMO-1234"}"""
+    val failCatalog = AtomicBoolean(subscription)
     val sent = CopyOnWriteArrayList<JsonObject>()
     val vibe = "Mistral Vibe 1.0 · Apache-2.0 · Python"
     val sameBinary = "SHA-256 ${"a".repeat(64)}"
@@ -31,7 +33,10 @@ internal fun ComposeContentTestRule.connectAcp(subscription: Boolean = false) {
                             "GET /api/installations" -> beaconInstallationsFixture()
                             "GET /api/account/session" -> beaconAccountFixture("fixture")
                             "GET /api/installations/fixture/api/accounts/providers/acp" ->
-                                """{"kind":"available","providers":[
+                                if (failCatalog.getAndSet(false))
+                                    """{"kind":"unsupported","message":"Unavailable"}"""
+                                else
+                                    """{"kind":"available","providers":[
                                     {"id":"vibe-3.2.9","name":"$vibe"},
                                     {"id":"qualification-only-kiro-3.14.0","name":"Kiro"},
                                     {"id":"$GROK_BUILD","name":"Grok Build"},
@@ -78,22 +83,32 @@ internal fun ComposeContentTestRule.connectAcp(subscription: Boolean = false) {
                                     challenge
                                 )
                             else null,
-                            "acp",
+                            if (subscription) "codex" else ACP,
+                            acpNames = listOf("MISTRAL VIBE", "Mistral Vibe 2"),
                             changed = { submitted = true },
                             close = { closed = true },
                         )
                 }
             }
+            if (subscription) {
+                waitUntil(15000) {
+                    onAllNodesWithText("Réessayer").fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText("Continuer vers la connexion").assertIsEnabled()
+                onNodeWithText("Réessayer").performScrollTo().performClick()
+            }
             waitUntil(15000) {
                 onAllNodesWithText("Mistral Vibe").fetchSemanticsNodes().isNotEmpty()
             }
             val submit = onNodeWithText("Préparer et connecter")
-            submit.assertIsNotEnabled()
             onNodeWithText("AWS Kiro").assertIsNotEnabled()
-            onNode(hasText("Clé API") and !isEnabled()).assertIsNotEnabled()
+            if (!subscription) {
+                submit.assertIsNotEnabled()
+                onNode(hasText("Clé API") and !isEnabled()).assertIsNotEnabled()
+            }
             onNodeWithText("Mistral Vibe").performScrollTo().performClick()
             onNodeWithTag("acp-search").assertDoesNotExist()
-            onNode(hasText("Mistral Vibe") and hasSetTextAction()).assertExists()
+            onNode(hasText("Mistral Vibe 3") and hasSetTextAction()).assertExists()
             onNodeWithText(vibe).assertDoesNotExist()
             onNodeWithText("Détails techniques").performScrollTo().performClick()
             onNodeWithText(vibe).assertExists()

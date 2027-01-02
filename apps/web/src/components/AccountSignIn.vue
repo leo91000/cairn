@@ -44,7 +44,6 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{ close: [] }>()
 const chosen = ref<Provider>(props.provider ?? 'codex')
-const name = ref(props.account?.name ?? '')
 const apiKey = ref('')
 // Only key and credential accounts open this sheet to reconnect; sign-in accounts reconnect directly.
 const modelProvider = ref(props.account?.modelProvider ?? 'opencode')
@@ -67,7 +66,7 @@ async function loadCatalog() {
     catalog.value = result.providers
   }
   catch (error) {
-    catalogError.value = (error as Error).message
+    catalogError.value = (error as Error).message || 'Try again.'
   }
   finally {
     loadingCatalog.value = false
@@ -100,7 +99,27 @@ const cards = computed(() => [
 ])
 
 const direct = computed(() => acp.value ? engineFor(modelProvider.value) : undefined)
-const editedName = ref(false)
+const editedName = ref<string>()
+const name = computed({
+  get() {
+    if (props.account)
+      return props.account.name
+    if (editedName.value !== undefined)
+      return editedName.value
+    const label = direct.value?.label
+    if (!label)
+      return ''
+
+    const used = new Set(props.accounts.accounts.value.filter(item => item.provider === 'acp').map(item => item.name.toLowerCase()))
+    let candidate: string = label
+    for (let n = 2; used.has(candidate.toLowerCase()); n++)
+      candidate = `${label} ${n}`
+    return candidate
+  },
+  set(value: string) {
+    editedName.value = value
+  },
+})
 
 function choose(provider: Provider, id?: string) {
   if (chosen.value === provider && direct.value?.id === id)
@@ -110,9 +129,6 @@ function choose(provider: Provider, id?: string) {
     search.value = ''
     modelProvider.value = id ?? ''
   }
-
-  if (!editedName.value)
-    name.value = engineFor(id)?.label ?? ''
 }
 
 const profiles = computed(() => {
@@ -409,6 +425,12 @@ async function close() {
             </span>
           </button>
         </div>
+        <UiAlert v-if="catalogError">
+          Could not load the ACP catalog. {{ catalogError }}
+          <UiButton type="button" size="small" @click="loadCatalog">
+            Retry
+          </UiButton>
+        </UiAlert>
         <label class="gap-1.5 text-sm text-ink">
           {{ acp && !direct ? 'Instance name' : 'Name' }}
           <input
@@ -418,7 +440,6 @@ async function close() {
             placeholder="e.g. Work"
             :required="acp"
             :disabled="busy || !!account"
-            @input="editedName = true"
           >
         </label>
         <template v-if="offersChoice">
@@ -509,12 +530,6 @@ async function close() {
             <legend v-if="!direct && !account" class="mb-1.5 text-sm font-semibold">
               ACP catalog
             </legend>
-            <UiAlert v-if="catalogError">
-              {{ catalogError }}
-              <UiButton type="button" size="small" @click="loadCatalog">
-                Retry
-              </UiButton>
-            </UiAlert>
             <input
               v-if="!account && !direct"
               v-model="search"

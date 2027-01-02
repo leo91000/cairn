@@ -36,6 +36,14 @@ internal enum class Engine(val id: String, val label: String, val detail: String
     val mark: ImageVector by lazy { brandMark(label, path) }
 }
 
+internal fun Engine.suggestName(names: List<String>): String {
+    val used = names.map { it.lowercase() }.toSet()
+    var candidate = label
+    var number = 2
+    while (candidate.lowercase() in used) candidate = "$label ${number++}"
+    return candidate
+}
+
 internal fun profileEngine(id: String?) = Engine.entries.find { it.id == id }
 
 internal val Account.engine
@@ -54,13 +62,16 @@ internal fun modelEngine(provider: String, description: String?): Engine? =
 internal data class AcpCatalog(
     val profiles: List<ApiKeyProvider> = emptyList(),
     val loading: Boolean = false,
-    val error: String = "",
+    val failed: Boolean = false,
+    val retry: () -> Unit = {},
 )
 
 @Composable
 internal fun rememberAcpCatalog(vm: CairnViewModel): AcpCatalog {
+    var attempt by remember { mutableIntStateOf(0) }
     val catalog by
-        produceState(AcpCatalog(loading = true), vm) {
+        produceState(AcpCatalog(loading = true), vm, attempt) {
+            value = AcpCatalog(loading = true)
             value =
                 try {
                     val result =
@@ -69,15 +80,21 @@ internal fun rememberAcpCatalog(vm: CairnViewModel): AcpCatalog {
                         }
                     when (result) {
                         is AccountProvidersOutput.A -> AcpCatalog(result.providers)
-                        is AccountProvidersOutput.B -> AcpCatalog(error = result.message)
+                        is AccountProvidersOutput.B -> AcpCatalog(failed = true)
                     }
                 } catch (e: CancellationException) {
                     throw e
-                } catch (e: Exception) {
-                    AcpCatalog(error = e.message ?: "Impossible de charger le catalogue ACP.")
+                } catch (_: Exception) {
+                    AcpCatalog(failed = true)
                 }
         }
-    return catalog
+    return catalog.copy(retry = { attempt++ })
+}
+
+@Composable
+internal fun CatalogFailure(catalog: AcpCatalog) {
+    Text("Impossible de charger le catalogue ACP.", color = MaterialTheme.colorScheme.error)
+    TextButton(onClick = catalog.retry) { Text("Réessayer") }
 }
 
 @Composable
@@ -108,6 +125,7 @@ internal fun ConnectionCards(
             if (enabled && selected != id) choose(id)
         }
     }
+    if (catalog.failed) CatalogFailure(catalog)
 }
 
 @Composable

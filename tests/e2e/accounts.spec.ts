@@ -36,6 +36,37 @@ test('approved engines have direct cards on a phone', async ({ page }, testInfo)
   await page.screenshot({ path: testInfo.outputPath('engine-cards-mobile.png'), animations: 'disabled' })
 })
 
+test('the account chooser can retry a missing catalog and suggests an unused ACP name', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const accounts = ['GROK BUILD', 'Grok Build 2'].map((name, index) => ({
+    id: randomUUID(),
+    provider: 'acp',
+    modelProvider: index ? 'grok-1.0.122' : 'vibe-3.2.9',
+    name,
+    enabled: !!index,
+    state: 'ready',
+    status: index ? 'next' : 'paused',
+    activeChatIds: [],
+    createdAt: Date.now(),
+  }))
+  const providers = [{ id: 'grok-1.0.122', name: 'xAI Grok Build · subscription' }]
+  await page.route('**/api/accounts', route => route.fulfill({ json: { accounts, signIn: null } }))
+  await page.route('**/api/accounts/providers/acp', route => route.fulfill({ json: { kind: 'available', providers } }))
+  await page.route('**/api/accounts/providers/acp', route => route.fulfill({ json: { kind: 'unsupported', message: 'Unavailable' } }), { times: 1 })
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByRole('radio', { name: /^Codex/ })).toBeChecked()
+  await expect(dialog.getByText(/Could not load the ACP catalog/)).toBeVisible()
+  await dialog.getByRole('button', { name: 'Retry' }).click()
+  await dialog.getByRole('radio', { name: /^Grok Build/ }).click()
+  const name = dialog.getByLabel('Name', { exact: true })
+  await expect(name).toHaveValue('Grok Build 3')
+  await name.fill('Personal')
+  await dialog.getByRole('radio', { name: /^Codex/ }).click()
+  await expect(name).toHaveValue('Personal')
+})
+
 test('Grok Build connects an ACP instance by device code without an API key', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const modelProvider = 'grok-1.0.122'

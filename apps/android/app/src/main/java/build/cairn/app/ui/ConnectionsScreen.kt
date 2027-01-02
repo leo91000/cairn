@@ -484,6 +484,7 @@ fun ConnectionsScreen(
             flow,
             adding,
             account = replacing,
+            acpNames = accounts.filter { it.provider == ACP }.map { it.name },
             changed = { loadAccounts() },
         ) {
             addingAccount = false
