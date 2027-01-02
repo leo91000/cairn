@@ -12,8 +12,8 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
-import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -157,7 +157,8 @@ class ActivityMotionTest {
 
     @Test
     fun theTimelineOpensItsHeightWhileTheStepsItShowsStayStill() {
-        showSteps(command(1), command(2))
+        // Keep the first connector inside the reveal clip when sampling its height.
+        showSteps(command(1), command(2), command(3))
         compose.mainClock.autoAdvance = false
         compose.onNodeWithTag("agent-actions").performClick()
         compose.mainClock.advanceTimeByFrame()
@@ -193,7 +194,7 @@ class ActivityMotionTest {
         compose.onAllNodesWithTag("agent-step", useUnmergedTree = true).assertCountEquals(2)
         // No intervening render after the opening grace period. The tap is the first live update.
         now = OPENING_GRACE_MS
-        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.onNodeWithContentDescription("Suivantes (1)").performClick()
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(32)
         assertEquals("the steps already there stay still", rest, node("agent-step", 1).top())
@@ -248,7 +249,7 @@ class ActivityMotionTest {
         compose.mainClock.advanceTimeByFrame()
         compose.mainClock.advanceTimeBy(40)
         compose.onAllNodesWithTag("agent-step", useUnmergedTree = true).assertCountEquals(1)
-        compose.onNodeWithText("Suivantes (2)").performClick()
+        compose.onNodeWithContentDescription("Suivantes (2)").performClick()
         compose.mainClock.advanceTimeBy(48)
         assertEquals(rest, node("agent-step-mark", 1).right())
         assertEquals(26.dp, node("agent-step-mark", 2).width())
@@ -295,7 +296,7 @@ class ActivityMotionTest {
         compose.mainClock.advanceTimeBy(40)
         assertEquals(rest, node("agent-step-mark", 1).right())
         assertEquals(drawn, node("agent-step-connector", 0).height())
-        compose.onNodeWithText("Suivantes (1)").performClick()
+        compose.onNodeWithContentDescription("Suivantes (1)").performClick()
         compose.mainClock.advanceTimeBy(32)
         assertTrue(node("agent-step-connector", 1).height() > 4.dp)
         assertTrue(compose.onNodeWithTag("agent-timeline", useUnmergedTree = true).height() > open)

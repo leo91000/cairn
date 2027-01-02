@@ -277,17 +277,31 @@ abstract class ComparisonCases {
 
                 fun prepareLaunch() {
                     await(hasSetTextAction() and isEnabled())
+                    val field = compose.onNode(hasSetTextAction())
+                    val emptyHeight =
+                        compose
+                            .onNodeWithTag("conversation-composer")
+                            .getUnclippedBoundsInRoot()
+                            .let { it.bottom - it.top }
+                    field.performTextInput("Réparer le tri")
+                    val compare = hasContentDescription("Comparer des modèles")
+                    await(compare)
+                    compose.onNode(compare).assertIsDisplayed()
                     compose
-                        .onNode(hasSetTextAction())
-                        .performTextInput("Réparer le tri ghp_0123456789abcdefghij")
+                        .onNodeWithTag("conversation-composer")
+                        .assertHeightIsEqualTo(emptyHeight)
+                    compose.screenshot("comparison-composer", settle = true) {
+                        onNodeWithTag("conversation-composer")
+                    }
+                    field.performTextInput(" ghp_0123456789abcdefghij")
                     compose.onNodeWithTag("secret-review").performClick()
                     compose
                         .onNodeWithText("Ce n’est pas un secret · Inclure")
                         .performScrollTo()
                         .performClick()
                     compose.onNodeWithText("Fermer").performClick()
-                    await(hasTestTag("compare-models"))
-                    compose.onNodeWithTag("compare-models").performClick()
+                    await(compare)
+                    compose.onNode(compare).performClick()
                     await(hasTestTag("comparison-tests"))
                     compose.onNode(hasText(comparison.task) and !hasSetTextAction()).assertExists()
                     compose

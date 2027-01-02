@@ -22,7 +22,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -609,42 +608,31 @@ internal fun AgentActions(
                     Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        if (first > 0)
-                            TextButton(
-                                enabled = expanded,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 2.dp),
-                                onClick = { showThrough(first) },
-                            ) {
-                                Text("Précédentes", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
+                        Text(
+                            if (total == 1) "1 étape" else "${first + 1}–$limit sur $total",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                         if (changes > 0)
-                            TextButton(
-                                enabled = expanded,
-                                onClick = { showUpdates() },
-                                contentPadding = PaddingValues(horizontal = 2.dp),
+                            ActionIcon(
+                                "Actualiser ($changes)",
+                                CairnIcons.Retry,
+                                expanded,
+                                count = changes,
                             ) {
-                                Text("Actualiser ($changes)", maxLines = 1)
+                                showUpdates()
                             }
-                        else
-                            Text(
-                                if (total == 1) "1 étape" else "${first + 1}–$limit sur ${total}",
-                                style = MaterialTheme.typography.labelSmall,
-                            )
+                        if (first > 0)
+                            ActionIcon("Précédentes", CairnIcons.Left, expanded) {
+                                showThrough(first)
+                            }
                         if (newer > 0)
-                            TextButton(
-                                enabled = expanded,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 2.dp),
-                                onClick = { showThrough(limit + STEP_PAGE_SIZE) },
-                            ) {
-                                Text(
-                                    "Suivantes ($newer)",
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                            ActionIcon("Suivantes ($newer)", CairnIcons.Right, expanded) {
+                                showThrough(limit + STEP_PAGE_SIZE)
                             }
                     }
                     rows.forEachIndexed { index, item ->
@@ -670,43 +658,33 @@ internal fun AgentActions(
                             }
                         }
                     }
-                    // When following the tail, the header can be several screens away.
-                    if (rows.size > 1)
+                    // Repeat controls when the header may be off screen or a jump skips pages.
+                    if (rows.size > 5 || newer > STEP_PAGE_SIZE)
                         Row(
                             Modifier.fillMaxWidth().heightIn(min = 48.dp),
                             horizontalArrangement = Arrangement.Center,
                         ) {
                             if (changes > 0)
-                                TextButton(
-                                    enabled = expanded,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { showUpdates() },
+                                ActionIcon(
+                                    "Voir les mises à jour ($changes)",
+                                    CairnIcons.Retry,
+                                    expanded,
+                                    count = changes,
                                 ) {
-                                    Text(
-                                        "Voir les mises à jour ($changes)",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    showUpdates()
                                 }
                             if (newer > 0)
-                                TextButton(
-                                    enabled = expanded,
-                                    modifier = Modifier.weight(1f),
-                                    onClick = { showThrough(total) },
+                                ActionIcon(
+                                    "Dernières étapes ($newer)",
+                                    CairnIcons.Bottom,
+                                    expanded,
+                                    count = newer,
                                 ) {
-                                    Text(
-                                        "Dernières étapes ($newer)",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                    showThrough(total)
                                 }
                             if (changes == 0 && newer == 0)
-                                TextButton(enabled = expanded, onClick = { collapse() }) {
-                                    Text(
-                                        "Masquer les étapes",
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
+                                ActionIcon("Masquer les étapes", CairnIcons.Up, expanded) {
+                                    collapse()
                                 }
                         }
                 }

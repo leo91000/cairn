@@ -1,5 +1,16 @@
 # Android 0.6.0 / web parity
 
+## Conversation controls
+
+Both clients use a split view icon to compare models. Android puts it beside
+the agent and project selectors and web keeps it beside the model picker.
+Recent pairs show a matching agent and project name once while retaining both
+in the accessible label. Timeline navigation uses chevrons beside the range.
+Refresh and jump controls carry counts. The footer appears for more than five
+visible steps or when jumping to the latest skips a page. The summary still
+collapses any open timeline. Action labels remain available to screen readers
+and through long press on Android or hover on web.
+
 ## GitHub links (2026-12-29)
 
 Both clients link multiple pull requests and issues to a conversation. Each

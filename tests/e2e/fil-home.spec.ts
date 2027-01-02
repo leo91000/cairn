@@ -124,7 +124,7 @@ test('a home card follows the question left once another is answered elsewhere',
 
 test('the home page says when all is balanced and starts again with a recent pair', async ({ page, workspace }) => {
   const ops = workspace.service.agent({ name: 'Ops' })
-  const project = await workspace.service.project({ name: 'Website', path: workspace.projectPath })
+  const project = await workspace.service.project({ name: 'Ops', path: workspace.projectPath })
   const done = await start(workspace, 'Check the backups', { agentId: ops.id, projectId: project.id })
   await expect.poll(() => workspace.service.store.run(done.id)?.status, { timeout: 30000 }).toBe('succeeded')
 
@@ -136,7 +136,9 @@ test('the home page says when all is balanced and starts again with a recent pai
 
   await page.getByRole('link', { name: 'New conversation' }).first().click()
   await expect(page).toHaveURL(/\/chats$/)
-  await page.getByRole('group', { name: 'Recent pairs' }).getByRole('button', { name: `Ops, ${project.name}`, exact: true }).click()
+  const pair = page.getByRole('group', { name: 'Recent pairs' }).getByRole('button', { name: `Ops, ${project.name}`, exact: true })
+  await expect(pair.getByText('Ops', { exact: true })).toHaveCount(1)
+  await pair.click()
   await expectTarget(page, 'Agent', 'Ops')
   await expectTarget(page, 'Project', project.name)
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeFocused()

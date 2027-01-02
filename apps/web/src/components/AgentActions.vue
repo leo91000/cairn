@@ -29,9 +29,12 @@ import {
   updatePageEnd,
 } from '../agent-steps'
 import {
+  ArrowDown,
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
+  ChevronUp,
   CircleCheck,
   Clock,
   FileText,
@@ -41,6 +44,7 @@ import {
   LoaderCircle,
   Pencil,
   Plug,
+  RotateCw,
   Search,
   Sparkles,
   Terminal,
@@ -53,6 +57,7 @@ import { iconBase } from '../ui'
 import ActivityArtifactCard from './ActivityArtifactCard.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
+import StepAction from './StepAction.vue'
 
 // The agent's actions between two messages, as on Android: a one-sentence summary that expands
 // into a timeline; each step opens its full detail. While the agent works, the step in progress
@@ -335,17 +340,27 @@ function stepState(step: (typeof steps.value)[number]) {
       <div v-if="expanded" class="steps-reveal">
         <div>
           <!-- Keep one line for paging so incoming controls never shift the steps below. -->
-          <div class="flex min-h-11 items-center justify-between gap-1 px-3 text-xs">
-            <button v-if="start" class="min-h-11 truncate text-accent" @click="showThrough(start)">
-              Previous steps
-            </button>
-            <button v-if="updates" class="min-h-11 shrink-0 text-accent" @click="showUpdates">
-              Show updates ({{ updates }})
-            </button>
-            <span v-else class="shrink-0 text-muted">{{ steps.length === 1 ? '1 step' : `${start + 1}–${end} of ${steps.length}` }}</span>
-            <button v-if="newer" class="min-h-11 truncate text-accent" @click="showThrough(end + STEP_PAGE_SIZE)">
-              Newer steps ({{ newer }})
-            </button>
+          <div class="flex min-h-11 items-center pr-2 pl-3.5 text-xs">
+            <span class="min-w-0 flex-1 truncate text-muted tabular-nums">{{ steps.length === 1 ? '1 step' : `${start + 1}–${end} of ${steps.length}` }}</span>
+            <StepAction
+              v-if="updates"
+              :icon="RotateCw"
+              :label="`Show updates (${updates})`"
+              :count="updates"
+              @click="showUpdates"
+            />
+            <StepAction
+              v-if="start"
+              :icon="ChevronLeft"
+              label="Previous steps"
+              @click="showThrough(start)"
+            />
+            <StepAction
+              v-if="newer"
+              :icon="ChevronRight"
+              :label="`Newer steps (${newer})`"
+              @click="showThrough(end + STEP_PAGE_SIZE)"
+            />
           </div>
           <ol :id="timelineId" class="m-0! list-none pr-2.5 pb-3 pl-3.5">
             <li v-for="(step, index) in visible" :key="step.id" :class="{ 'step-arrive': arriving.has(step.id) }">
@@ -395,17 +410,28 @@ function stepState(step: (typeof steps.value)[number]) {
               </button>
             </li>
           </ol>
-          <!-- The header scrolls out of view when following the last steps. -->
-          <div v-if="visible.length > 1" class="flex min-h-11 items-center justify-center gap-3 border-t border-line px-3 text-xs">
-            <button v-if="updates" class="min-h-11 truncate text-accent" @click="showUpdates">
-              Refresh steps ({{ updates }})
-            </button>
-            <button v-if="newer" class="min-h-11 truncate text-accent" @click="showThrough(steps.length)">
-              Jump to latest ({{ newer }})
-            </button>
-            <button v-if="!updates && !newer" class="min-h-11 text-muted" @click="toggle">
-              Collapse steps
-            </button>
+          <!-- Repeat controls when the header may be off screen or a jump skips pages. -->
+          <div v-if="visible.length > 5 || newer > STEP_PAGE_SIZE" class="flex min-h-11 items-center justify-center gap-3 border-t border-line px-3">
+            <StepAction
+              v-if="updates"
+              :icon="RotateCw"
+              :label="`Refresh steps (${updates})`"
+              :count="updates"
+              @click="showUpdates"
+            />
+            <StepAction
+              v-if="newer"
+              :icon="ArrowDown"
+              :label="`Jump to latest (${newer})`"
+              :count="newer"
+              @click="showThrough(steps.length)"
+            />
+            <StepAction
+              v-if="!updates && !newer"
+              :icon="ChevronUp"
+              label="Collapse steps"
+              @click="toggle"
+            />
           </div>
         </div>
       </div>

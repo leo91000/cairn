@@ -160,6 +160,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Columns2,
   FileCode,
   GitBranch,
   GitFork,
@@ -3532,14 +3533,14 @@ function key(event: KeyboardEvent) {
                       <button
                         v-if="offersComparison"
                         type="button"
-                        class="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3 text-sm font-medium text-muted hover:bg-hover disabled:opacity-50 phone:px-2"
+                        :class="iconButton"
                         aria-label="Compare models"
                         aria-haspopup="dialog"
                         :title="canCompare ? 'Compare models on separate copies of this project' : 'Write a text message without attachments, a goal or plan mode to compare models'"
                         :disabled="busy || !canCompare"
                         @click="comparingModels = true"
                       >
-                        <Icon :name="GitFork" :size="15" /><span class="phone:hidden">Compare</span>
+                        <Icon :name="Columns2" :size="19" />
                       </button>
                       <button
                         v-if="planAllowed || planning"
@@ -3646,7 +3647,7 @@ function key(event: KeyboardEvent) {
               >
                 <AgentAvatar :name="pair.agentName" :identity="pair.agentId" :size="22" />
                 <span class="truncate font-medium">{{ pair.agentName }}</span>
-                <span class="truncate text-muted">{{ pair.projectName || 'All projects' }}</span>
+                <span v-if="!pair.projectId || pair.projectName !== pair.agentName" class="truncate text-muted">{{ pair.projectName || 'All projects' }}</span>
               </button>
             </div>
             <div v-else class="flex flex-wrap gap-2" :class="{ 'justify-center': balanced }">

@@ -6,10 +6,12 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathBuilder
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import build.cairn.app.ui.SignalIcons.line
@@ -299,6 +301,21 @@ internal object CairnIcons {
             moveTo(15.5f, 4.5f)
             lineTo(19.5f, 4.5f)
             lineTo(19.5f, 8.5f)
+        }
+    val Compare =
+        line("Compare") {
+            moveTo(6f, 3f)
+            lineTo(18f, 3f)
+            quadTo(21f, 3f, 21f, 6f)
+            lineTo(21f, 18f)
+            quadTo(21f, 21f, 18f, 21f)
+            lineTo(6f, 21f)
+            quadTo(3f, 21f, 3f, 18f)
+            lineTo(3f, 6f)
+            quadTo(3f, 3f, 6f, 3f)
+            close()
+            moveTo(12f, 3f)
+            lineTo(12f, 21f)
         }
     val Grid =
         line("Réglages") {
@@ -975,6 +992,7 @@ internal fun ActionIcon(
     icon: ImageVector,
     enabled: Boolean = true,
     compact: Boolean = false,
+    count: Int? = null,
     onClick: () -> Unit,
 ) {
     TooltipBox(
@@ -982,12 +1000,21 @@ internal fun ActionIcon(
         tooltip = { PlainTooltip { Text(label) } },
         state = rememberTooltipState(),
     ) {
-        IconButton(
-            onClick = onClick,
-            enabled = enabled,
-            modifier = if (compact) Modifier.size(32.dp) else Modifier,
-        ) {
-            Icon(icon, label, Modifier.size(if (compact) 16.dp else 22.dp))
+        Box {
+            IconButton(
+                onClick = onClick,
+                enabled = enabled,
+                modifier = if (compact) Modifier.size(32.dp) else Modifier,
+            ) {
+                Icon(icon, label, Modifier.size(if (compact) 16.dp else 22.dp))
+            }
+            if (count != null)
+                Badge(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.TopEnd).clearAndSetSemantics {},
+                ) {
+                    Text(if (count > 99) "99+" else count.toString())
+                }
         }
     }
 }
