@@ -284,8 +284,9 @@ abstract class ComparisonCases {
                             .getUnclippedBoundsInRoot()
                             .let { it.bottom - it.top }
                     field.performTextInput("Réparer le tri")
-                    await(hasTestTag("compare-models"))
-                    compose.onNodeWithTag("compare-models").assertIsDisplayed()
+                    val compare = hasContentDescription("Comparer des modèles")
+                    await(compare)
+                    compose.onNode(compare).assertIsDisplayed()
                     compose
                         .onNodeWithTag("conversation-composer")
                         .assertHeightIsEqualTo(emptyHeight)
@@ -299,11 +300,8 @@ abstract class ComparisonCases {
                         .performScrollTo()
                         .performClick()
                     compose.onNodeWithText("Fermer").performClick()
-                    await(hasTestTag("compare-models"))
-                    compose
-                        .onNodeWithTag("compare-models")
-                        .assertContentDescriptionEquals("Comparer des modèles")
-                        .performClick()
+                    await(compare)
+                    compose.onNode(compare).performClick()
                     await(hasTestTag("comparison-tests"))
                     compose.onNode(hasText(comparison.task) and !hasSetTextAction()).assertExists()
                     compose

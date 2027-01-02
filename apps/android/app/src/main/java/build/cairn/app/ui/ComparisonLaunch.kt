@@ -179,7 +179,6 @@ internal fun CompareModels(
         "Comparer des modèles",
         CairnIcons.Compare,
         enabled = !state.busy,
-        modifier = Modifier.testTag("compare-models"),
     ) {
         focus.clearFocus()
         vm.clearMessage()

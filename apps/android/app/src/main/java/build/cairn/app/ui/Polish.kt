@@ -992,7 +992,6 @@ internal fun ActionIcon(
     icon: ImageVector,
     enabled: Boolean = true,
     compact: Boolean = false,
-    modifier: Modifier = Modifier,
     count: Int? = null,
     onClick: () -> Unit,
 ) {
@@ -1005,7 +1004,7 @@ internal fun ActionIcon(
             IconButton(
                 onClick = onClick,
                 enabled = enabled,
-                modifier = if (compact) modifier.size(32.dp) else modifier,
+                modifier = if (compact) Modifier.size(32.dp) else Modifier,
             ) {
                 Icon(icon, label, Modifier.size(if (compact) 16.dp else 22.dp))
             }
