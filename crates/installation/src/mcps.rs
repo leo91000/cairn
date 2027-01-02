@@ -106,7 +106,7 @@ fn agent_origin<'a>(s: &'a Service, run: &Value) -> &'a str {
     }
 }
 
-/// Where each coding agent's chat plan keeps the environment of `cairn_browser`.
+/// Map-based environments for `cairn_browser`. ACP uses a list of name/value pairs.
 const BROWSER_ENVIRONMENTS: [&str; 4] = [
     "/codexConfig/mcp_servers/cairn_browser/env",
     "/claudeMcps/mcpServers/cairn_browser/env",
@@ -126,12 +126,17 @@ pub(crate) async fn fit_browser(
     let Some(node) = node.filter(|_| backend == "native") else {
         return Ok(());
     };
-    let Some(path) = BROWSER_ENVIRONMENTS
+    let path = BROWSER_ENVIRONMENTS
         .into_iter()
-        .find(|path| chat.pointer(path).is_some_and(Value::is_object))
-    else {
+        .find(|path| chat.pointer(path).is_some_and(Value::is_object));
+    let acp = chat["acpMcp"].as_array().and_then(|servers| {
+        servers
+            .iter()
+            .position(|server| server["name"] == "cairn_browser" && server["env"].is_array())
+    });
+    if path.is_none() && acp.is_none() {
         return Ok(());
-    };
+    }
 
     let Some(node) = s.store.node(node).await? else {
         return Ok(());
@@ -143,14 +148,25 @@ pub(crate) async fn fit_browser(
 
     let offered = node.capabilities.backend == cairn_contracts::NodeBackend::Native
         && !node.browser_gpu_disabled;
-    if offered && let Some(environment) = chat.pointer_mut(path) {
+    if offered && let Some(environment) = path.and_then(|path| chat.pointer_mut(path)) {
         environment["CAIRN_BROWSER_GPU"] = "1".into();
+    }
+    if let Some(index) = acp
+        && let Some(environment) = chat["acpMcp"][index]["env"].as_array_mut()
+    {
+        environment.retain(|entry| entry["name"] != "CAIRN_BROWSER_GPU");
+        if offered {
+            environment.push(json!({ "name": "CAIRN_BROWSER_GPU", "value": "1" }));
+        }
     }
     Ok(())
 }
 
 /// Windows nodes do not receive the managed browser.
 fn withhold_browser(chat: &mut Value) {
+    if let Some(servers) = chat.get_mut("acpMcp").and_then(Value::as_array_mut) {
+        servers.retain(|server| server["name"] != "cairn_browser");
+    }
     for path in BROWSER_ENVIRONMENTS {
         if let Some((server, _)) = path.rsplit_once('/')
             && let Some((servers, name)) = server.rsplit_once('/')
@@ -1621,6 +1637,12 @@ mod windows_browser_tests {
 
     #[test]
     fn windows_plans_lose_only_the_managed_browser() {
+        let mut acp = json!({
+            "acpMcp": [{"name": "cairn_browser", "env": []}, {"name": "cairn_workspace"}],
+        });
+        withhold_browser(&mut acp);
+        assert_eq!(acp["acpMcp"], json!([{"name": "cairn_workspace"}]));
+
         for path in BROWSER_ENVIRONMENTS {
             let (server, environment) = path.rsplit_once('/').unwrap();
             let (servers, name) = server.rsplit_once('/').unwrap();
