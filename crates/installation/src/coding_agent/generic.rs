@@ -34,6 +34,7 @@ impl ExecutionAdapter for Acp {
     fn isolate_environment(&self, env: &mut Environment, home: &Path) {
         env.retain(|key, _| {
             !key.starts_with("ACP_")
+                && !key.starts_with("GROK_")
                 && !matches!(
                     key.as_str(),
                     "GEMINI_API_KEY" | "MISTRAL_API_KEY" | "KIRO_API_KEY"
@@ -43,11 +44,12 @@ impl ExecutionAdapter for Acp {
     }
 
     fn validate_agent(&self, agent: &Value) -> Result<()> {
-        catalog::selection(text(agent, "model"))?;
+        let (_, model) = catalog::selection(text(agent, "model"))?;
         let access = crate::service::policy(agent);
-        if access["sandbox"] != "yolo" || access["backend"] != "firecracker" {
+        let native = model == catalog::GROK_MODEL && access["backend"] == "native";
+        if access["sandbox"] != "yolo" || (!native && access["backend"] != "firecracker") {
             return Err(Error::bad(
-                "ACP requires YOLO access in a Firecracker microVM.",
+                "ACP requires YOLO access in a Firecracker microVM or on a supported native node.",
             ));
         }
         if !text(agent, "speed").is_empty()

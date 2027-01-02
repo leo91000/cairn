@@ -230,7 +230,7 @@ internal fun reconnectLabel(account: Account, short: Boolean = false): String =
 
 internal fun accountRemovalMessage(account: Account): String =
     if (account.provider == ACP)
-        "La clé enregistrée sera supprimée. Les conversations liées à cette instance ne pourront plus reprendre. Pour suspendre temporairement les nouvelles exécutions, désactivez « Utiliser pour les nouvelles exécutions »."
+        "Les identifiants enregistrés seront supprimés. Les conversations liées à cette instance ne pourront plus reprendre. Pour suspendre temporairement les nouvelles exécutions, désactivez « Utiliser pour les nouvelles exécutions »."
     else
         "Ses identifiants sont supprimés du serveur. Les exécutions ${providerLabel(account.provider)} utiliseront vos autres comptes."
 
@@ -804,13 +804,18 @@ internal fun AccountSignInSheet(
     // Antigravity offers its connection kinds natively: a key, Google Cloud or a Google account.
     val antigravity = agent.accountSignIn
     val googleCloud = antigravity && modelProvider == GOOGLE_CLOUD
-    val usesKey = agent.apiKeys && !(antigravity && modelProvider == GOOGLE_ACCOUNT)
+    val grok = acp && modelProvider == GROK_BUILD
+    val usesKey = agent.apiKeys && !grok && !(antigravity && modelProvider == GOOGLE_ACCOUNT)
     val acpApproved = acp && keyProviders.any { it.id == modelProvider && !it.qualificationOnly }
     val keyReady =
         when {
             googleCloud ->
                 credentials.isNotBlank() && googleCloudCredentialsError(credentials) == null
-            acp -> name.isNotBlank() && !loadingProviders && acpApproved && apiKey.isNotBlank()
+            acp ->
+                name.isNotBlank() &&
+                    !loadingProviders &&
+                    acpApproved &&
+                    (grok || apiKey.isNotBlank())
             antigravity -> apiKey.isNotBlank()
             else -> !loadingProviders && keyProviders.isNotEmpty() && apiKey.isNotBlank()
         }
@@ -878,6 +883,7 @@ internal fun AccountSignInSheet(
                             else if (googleCloud) "Remplacer les identifiants"
                             else "Remplacer la clé API"
                         flow.state == "failed" -> "Nouvel essai nécessaire"
+                        flow.provider == ACP -> "Connecter votre compte Grok"
                         codingAgent(flow.provider).accountSignIn -> "Connecter votre compte Google"
                         else ->
                             "Connecter votre ${codingAgent(flow.provider).subscription.replaceFirstChar { it.lowercase() }}"
@@ -887,7 +893,8 @@ internal fun AccountSignInSheet(
                 // The choices below already name what Antigravity accepts.
                 if (flow == null && !antigravity)
                     Text(
-                        if (acp) "Chaque instance ACP associe un moteur précis à sa propre clé."
+                        if (acp)
+                            "Chaque instance ACP associe un moteur à un compte ou à une clé API."
                         else if (usesKey) "Une clé API par fournisseur de modèles."
                         else "Votre mot de passe reste chez ${agent.vendor}.",
                         style = MaterialTheme.typography.bodySmall,
@@ -956,7 +963,7 @@ internal fun AccountSignInSheet(
                             Note(
                                 "${if (googleCloud) "Chiffrés" else "Chiffrée"} sur votre installation."
                             )
-                    } else if (usesKey) {
+                    } else if (usesKey || acp) {
                         if (providerError.isNotBlank())
                             Text(providerError, color = MaterialTheme.colorScheme.error)
                         if (acp) {
@@ -1011,25 +1018,31 @@ internal fun AccountSignInSheet(
                                     }
                                 }
                             }
-                        AccountKeyField(
-                            apiKey,
-                            "Clé API",
-                            enabled = !state.busy && !loadingProviders && (!acp || acpApproved),
-                            help =
-                                (if (modelProvider == "opencode-go")
-                                    "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."
+                        if (grok) {
+                            Note(
+                                "Connectez votre compte Grok par code pour utiliser votre abonnement avec Grok Build. Les limites de votre offre s’appliquent."
+                            )
+                        } else {
+                            AccountKeyField(
+                                apiKey,
+                                "Clé API",
+                                enabled = !state.busy && !loadingProviders && (!acp || acpApproved),
+                                help =
+                                    (if (modelProvider == "opencode-go")
+                                        "La clé est chiffrée sur votre installation. L’usage OpenCode Go est vérifié automatiquement."
+                                    else
+                                        "La clé est chiffrée sur votre installation. L’usage de ces clés n’est pas consulté ici.") +
+                                        "\n\nL’accès aux modèles est vérifié à l’envoi. L’offre, le solde et les réglages Privacy du fournisseur s’appliquent.",
+                            ) {
+                                apiKey = it
+                            }
+                            Note(
+                                if (acp)
+                                    "La clé est chiffrée sur votre installation. Le moteur la reçoit lors de l’exécution. Choisissez un moteur de confiance. Les identifiants d’Antigravity ne sont pas réutilisés."
                                 else
-                                    "La clé est chiffrée sur votre installation. L’usage de ces clés n’est pas consulté ici.") +
-                                    "\n\nL’accès aux modèles est vérifié à l’envoi. L’offre, le solde et les réglages Privacy du fournisseur s’appliquent.",
-                        ) {
-                            apiKey = it
+                                    "Chiffrée sur votre installation. L’offre et le solde du fournisseur s’appliquent."
+                            )
                         }
-                        Note(
-                            if (acp)
-                                "La clé est chiffrée sur votre installation. Le moteur la reçoit lors de l’exécution. Choisissez un moteur de confiance. Les identifiants d’Antigravity ne sont pas réutilisés."
-                            else
-                                "Chiffrée sur votre installation. L’offre et le solde du fournisseur s’appliquent."
-                        )
                     }
                     fun submit() = vm.perform {
                         val accountName =
@@ -1051,7 +1064,8 @@ internal fun AccountSignInSheet(
                                     ConnectAccountInput(
                                         provider = provider,
                                         name = accountName,
-                                        modelProvider = if (usesKey) modelProvider else null,
+                                        modelProvider =
+                                            if (usesKey || grok) modelProvider else null,
                                         apiKey = if (usesKey) key else null,
                                     )
                                 )
@@ -1076,6 +1090,7 @@ internal fun AccountSignInSheet(
                         if (googleCloud)
                             if (account == null) "Enregistrer les identifiants"
                             else "Remplacer les identifiants"
+                        else if (grok) "Se connecter à Grok"
                         else if (acp && account == null) "Préparer et connecter"
                         else if (usesKey)
                             if (account == null) "Enregistrer la clé API"
@@ -1085,7 +1100,7 @@ internal fun AccountSignInSheet(
                         container = MaterialTheme.colorScheme.primary,
                         content = MaterialTheme.colorScheme.onPrimary,
                         expand = true,
-                        enabled = !state.busy && (!usesKey || keyReady),
+                        enabled = !state.busy && ((!usesKey && !acp) || keyReady),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         if (!acp || keyReady) submit()
@@ -1116,7 +1131,7 @@ internal fun AccountSignInSheet(
                 }
                 else -> {
                     val verifying = flow.phase == "verifying" || submitted
-                    if (flow.provider == "codex") {
+                    if (flow.provider == "codex" || flow.provider == ACP) {
                         Step(
                             if (flow.code != null) StepState.DONE else StepState.CURRENT,
                             "1",
@@ -1126,7 +1141,8 @@ internal fun AccountSignInSheet(
                             if (verifying) StepState.DONE
                             else if (flow.code != null) StepState.CURRENT else StepState.LATER,
                             "2",
-                            "Saisissez ce code sur OpenAI",
+                            if (flow.provider == ACP) "Confirmez ce code sur le site de xAI"
+                            else "Saisissez ce code sur OpenAI",
                         ) {
                             if (flow.code != null && !verifying) {
                                 Surface(

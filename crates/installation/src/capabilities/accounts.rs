@@ -10,7 +10,7 @@ use cairn_contracts::*;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-const ACCOUNT_DESCRIPTION: &str = "For ACP, list owner-authorized profile revisions and use the exact instance/model ID from list_models with a Firecracker YOLO agent. Only human owners can prepare an instance and connect its key. Read model catalogs (including reasoning levels, routes and Codex service tiers), connection progress, account metadata and usage, or manage account settings/order with account policies. Refreshing credentials/usage, connecting, replacing credentials, submitting codes, cancelling sign-in and deleting credentials require an authenticated human owner; an installation grant is not human proof. Agents never receive sign-in challenges or credentials.";
+const ACCOUNT_DESCRIPTION: &str = "For ACP, list owner-authorized profile revisions and use the exact instance/model ID from list_models with YOLO on Linux x86-64. All profiles support Firecracker. Only Grok Build also supports native nodes. Only human owners can connect credentials or sign in to a Grok subscription. Read model catalogs (including reasoning levels, routes and Codex service tiers), connection progress, account metadata and usage, or manage account settings/order with account policies. Refreshing credentials/usage, connecting, replacing credentials, submitting codes, cancelling sign-in and deleting credentials require an authenticated human owner; an installation grant is not human proof. Agents never receive sign-in challenges or credentials.";
 
 crate::capabilities::operations! {
     AccountOperation, AccountOperationId, ACCOUNT_OPERATIONS, account_operation;
@@ -214,6 +214,15 @@ impl AccountOperation {
                 let with_key = input.api_key.is_some() || input.model_provider.is_some();
                 serde_json::to_value(if !human {
                     owner_connects()
+                } else if provider == crate::provider::Provider::Acp
+                    && input.model_provider.as_deref() == Some(crate::coding_agent::catalog::GROK)
+                    && input.api_key.is_none()
+                {
+                    crate::coding_agent::catalog::authorized(s, crate::coding_agent::catalog::GROK)
+                        .await?;
+                    ConnectAccountOutput::SignIn {
+                        sign_in: s.accounts.add(s, provider, &input.name).await?,
+                    }
                 } else if !accepts_keys && with_key {
                     ConnectAccountOutput::Unsupported {
                         provider: input.provider,

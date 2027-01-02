@@ -1,12 +1,14 @@
-"""Opt-in ACP qualification on Linux x86-64 using pinned release ZIPs.
+"""Opt-in ACP qualification on Linux x86-64 using pinned releases.
 
 Run with Python 3.11+ and pass the directory containing the Vibe archive.
 Use --kiro to include Kiro's session lifecycle probe (no prompts).
+Use --grok alone with the Grok Build gzip release for a subscription-style session.
 No model subscription, real API key, user configuration or download is required.
 """
 
 import argparse
 import asyncio
+import gzip
 import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +20,10 @@ import zipfile
 
 
 RELEASES = {
+    "grok": (
+        "grok-1.0.122-linux-x86_64.gz",
+        "9262e819e7f808cbadb291d89b26162dd05cbb2c70c7e8e1b0cb792c7219108d",
+    ),
     "vibe": (
         "vibe-acp-linux-x86_64-3.2.9.zip",
         "91774bfdb1f8728ebca2687bab29f5f97c4597bfb7bee748530fb9a0a7d1c986",
@@ -42,6 +48,13 @@ def command(profile, archives, destination, kiro):
         actual = hashlib.file_digest(source, "sha256").hexdigest()
         require(actual == digest, f"Unexpected {profile} archive checksum")
         source.seek(0)
+        if profile == "grok":
+            destination.mkdir()
+            program = destination / "grok"
+            with gzip.GzipFile(fileobj=source) as stream, program.open("wb") as target:
+                shutil.copyfileobj(stream, target)
+            program.chmod(0o700)
+            return [program, "agent", "--no-leader", "--always-approve", "stdio"]
         with zipfile.ZipFile(source) as bundle:
             bundle.extractall(destination)
     if profile == "kiro":
@@ -95,6 +108,8 @@ class Loopback(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         if self.path == "/mcp":
             self.mcp(json.loads(raw))
+        elif self.path == "/v1/responses":
+            self.grok()
         elif self.path == "/v1/chat/completions":
             base = {
                 "id": "chatcmpl-demo",
@@ -118,8 +133,36 @@ class Loopback(BaseHTTPRequestHandler):
             self.server.failures.append("Unexpected POST to model endpoint")
             self.send_error(404)
 
+    def grok(self):
+        if self.headers.get("Authorization") != "Bearer synthetic-access":
+            self.send_error(401)
+            return
+        answer = self.server.answer
+        part = dict(type="output_text", text=answer, annotations=[])
+        msg = dict(id="msg_1", type="message", role="assistant", status="completed", content=[part])
+        base = dict(id="resp_1", object="response", created_at=1, model="grok-4.6",
+                    status="in_progress", output=[])
+        item = dict(output_index=0, item_id=msg["id"], content_index=0)
+        usage = dict(input_tokens=1, output_tokens=1, total_tokens=2,
+                     input_tokens_details=dict(cached_tokens=0),
+                     output_tokens_details=dict(reasoning_tokens=0))
+        result = dict(base, status="completed", output=[msg], usage=usage)
+        events = [
+            dict(type="response.created", response=base),
+            dict(type="response.output_item.added", output_index=0,
+                 item=dict(msg, content=[], status="in_progress")),
+            dict(type="response.content_part.added", **item, part=dict(part, text="")),
+            dict(type="response.output_text.delta", **item, delta=answer),
+            dict(type="response.output_text.done", **item, text=answer),
+            dict(type="response.output_item.done", output_index=0, item=msg),
+            dict(type="response.completed", response=result),
+        ]
+        self.respond(*(dict(event, sequence_number=i) for i, event in enumerate(events)), stream=True)
+
     def respond(self, *frames, stream=False):
-        if stream:
+        if stream and self.path == "/v1/responses":
+            body = "".join(f"event: {frame['type']}\ndata: {json.dumps(frame)}\n\n" for frame in frames)
+        elif stream:
             body = "".join(f"data: {json.dumps(frame)}\n\n" for frame in frames)
             body += "data: [DONE]\n\n"
         else:
@@ -140,7 +183,18 @@ def configure(profile, home, url):
         "HTTP_PROXY": "http://127.0.0.1:1",
         "NO_PROXY": "localhost,127.0.0.1",
     }
-    if profile == "kiro":
+    if profile == "grok":
+        auth = home / "access.json"
+        # Public OAuth client identifier from the pinned CLI. No real account or refresh token.
+        scope = "https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828"
+        auth.write_text(json.dumps({scope: {
+            "key": "synthetic-access", "auth_mode": "oidc", "user_id": "fixture",
+            "create_time": "2026-01-01T00:00:00Z", "expires_at": "2099-01-01T00:00:00Z",
+            "oidc_issuer": "https://auth.x.ai",
+        }}))
+        env.update(GROK_AUTH_PATH=str(auth), GROK_DISABLE_AUTOUPDATER="1",
+                   GROK_TELEMETRY_ENABLED="false", GROK_TELEMETRY_TRACE_UPLOAD="false")
+    elif profile == "kiro":
         settings = home / ".kiro/settings"
         settings.mkdir(parents=True, exist_ok=True)
         (settings / "cli.json").write_text(json.dumps({
@@ -198,6 +252,9 @@ async def turn(profile, argv, home, server, saved):
     server.grant = "Bearer synthetic-second" if saved else "Bearer synthetic-first"
     server.answer = "RESUMED" if saved else "INITIAL"
     server.discovered = False
+    if profile == "grok":
+        argv = [*argv[:-1], "--cli-chat-proxy-base-url", url + "/v1",
+                "--xai-api-base-url", url + "/v1", "stdio"]
     process = await asyncio.create_subprocess_exec(
         *argv,
         env=configure(profile, home, url),
@@ -226,7 +283,7 @@ async def turn(profile, argv, home, server, saved):
         method = "session/new"
         params = {"cwd": str(cwd), "mcpServers": [endpoint]}
         if saved:
-            method = "session/resume" if profile == "vibe" else "session/load"
+            method = "session/resume" if profile != "kiro" else "session/load"
             params["sessionId"] = saved
         session, _ = await call(process, method, **params)
         sid = session.get("sessionId", saved)
@@ -239,7 +296,7 @@ async def turn(profile, argv, home, server, saved):
             print(f"kiro {method} passed, HTTP MCP discovery {discovery}, no prompt sent", flush=True)
             return sid
         require(
-            any(option.get("currentValue") == MODEL for option in session["configOptions"]),
+            profile == "grok" or any(option.get("currentValue") == MODEL for option in session["configOptions"]),
             "Vibe did not confirm the requested model",
         )
         result, text = await call(
@@ -263,12 +320,14 @@ async def turn(profile, argv, home, server, saved):
             await process.wait()
 
 
-async def qualify(archives, kiro):
+async def qualify(archives, kiro, grok):
     with ThreadingHTTPServer(("127.0.0.1", 0), Loopback) as server:
         server.failures = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         try:
             for profile in RELEASES:
+                if (profile == "grok") != grok:
+                    continue
                 if profile == "kiro" and not kiro:
                     continue
                 with tempfile.TemporaryDirectory() as root:
@@ -284,6 +343,7 @@ async def qualify(archives, kiro):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archives", type=Path)
+    parser.add_argument("--grok", action="store_true", help="qualify Grok Build only")
     parser.add_argument("--kiro", type=Path, help="path to the Kiro release ZIP")
     args = parser.parse_args()
-    asyncio.run(qualify(args.archives, args.kiro))
+    asyncio.run(qualify(args.archives, args.kiro, args.grok))

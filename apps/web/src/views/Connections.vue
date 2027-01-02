@@ -369,7 +369,7 @@ const primaryButton = [buttonBase, buttonVariants.primary, buttonSizes.default].
             />
           </div>
           <p v-else-if="group.provider === 'acp'" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
-            Each ACP instance has its own key and models. Runs stay on the selected instance.
+            Each ACP instance has its own credentials and models. Sign in to Grok Build here with your Grok account. Runs stay on the selected instance.
           </p>
           <p v-else-if="group.items.length > 1" class="px-5 py-2.5 text-[13px] text-muted phone:px-4">
             New {{ providers[group.provider].label }} runs prefer the available account with the most capacity left.

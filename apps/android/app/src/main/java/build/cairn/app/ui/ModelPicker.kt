@@ -60,7 +60,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 internal const val ACP_COMPATIBILITY =
-    "VM Firecracker Linux x86-64 en mode YOLO uniquement. Chaque conversation garde son instance. Les messages attendent le tour suivant. Plan, pilotage en cours de tour, questions à côté, compaction et modèle de secours sont indisponibles."
+    "Linux x86-64 en mode YOLO dans une VM Firecracker. Grok Build accepte aussi les machines natives. Chaque conversation garde son instance. Les messages attendent le tour suivant. Plan, pilotage en cours de tour, questions à côté, compaction et modèle de secours sont indisponibles."
 
 internal fun effortLabel(value: String): String =
     when (value) {

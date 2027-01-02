@@ -223,13 +223,18 @@ fun agentErrors(draft: AgentDraft): Map<AgentSection, String> = buildMap {
     if (agent.provider == ACP) {
         if (acpInstance(agent.model) == null)
             put(AgentSection.Engine, "Choisissez une instance ACP et son modèle.")
-        if (agent.access.backend != VM_BACKEND)
+        if (
+            agent.access.backend != VM_BACKEND &&
+                !(agent.grokBuild && agent.access.backend == NATIVE_BACKEND)
+        )
             put(
                 AgentSection.Nodes,
-                "ACP nécessite une VM Firecracker. Désactivez le choix automatique et l’exécution native, puis choisissez vos machines VM.",
+                if (agent.grokBuild)
+                    "Choisissez une VM Firecracker ou une machine native Linux x86-64."
+                else
+                    "ACP nécessite une VM Firecracker. Désactivez le choix automatique et l’exécution native, puis choisissez vos machines VM.",
             )
-        if (agent.access.sandbox != "yolo")
-            put(AgentSection.Sandbox, "ACP nécessite le mode YOLO dans la VM.")
+        if (agent.access.sandbox != "yolo") put(AgentSection.Sandbox, "ACP nécessite le mode YOLO.")
     }
     if (draft.timeout.trim().toIntOrNull() !in 0..720)
         put(AgentSection.Advanced, "Saisissez une limite entre 1 et 720 minutes.")
@@ -315,9 +320,13 @@ fun agentNodeChoices(nodes: List<ExecutionNode>, backend: String? = null): List<
 
 /** A matching VM target is not an assertion that the node is currently online. */
 fun Agent.acpTargets(nodes: List<ExecutionNode>): List<ExecutionNode> =
-    agentNodeChoices(nodes, VM_BACKEND).filter {
-        access.runsOn(it.id) && it.capabilities.os == LINUX && it.capabilities.arch == "x86_64"
-    }
+    agentNodeChoices(
+            nodes,
+            if (grokBuild && access.backend == NATIVE_BACKEND) NATIVE_BACKEND else VM_BACKEND,
+        )
+        .filter {
+            access.runsOn(it.id) && it.capabilities.os == LINUX && it.capabilities.arch == "x86_64"
+        }
 
 /** A run permission the agent holds on a node it cannot use. */
 data class HeldNode(val id: String, val name: String?, val otherBackend: Boolean)

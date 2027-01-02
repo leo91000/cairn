@@ -129,6 +129,8 @@ class AccountsJourneyTest {
         }
     }
 
+    @Test fun grokUsesDeviceSignInWithoutThePreviousKey() = compose.connectAcp(subscription = true)
+
     @Test fun acpRequiresAnExplicitProfileAndClearsKeysBetweenProfiles() = compose.connectAcp()
 
     @Test

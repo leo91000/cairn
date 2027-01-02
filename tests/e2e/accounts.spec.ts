@@ -22,6 +22,50 @@ async function signIn(page: import('@playwright/test').Page) {
   await authenticateWorkspace(page)
 }
 
+test('Grok Build connects an ACP instance by device code without an API key', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  const modelProvider = 'grok-1.0.122'
+  const providers = [{ id: modelProvider, name: 'xAI Grok Build · subscription' }]
+  const challenge = {
+    accountId: '331a98d0-26ec-4d93-bce3-e49af61eb9a3',
+    provider: 'acp',
+    state: 'pending',
+    phase: 'authorizing',
+    url: 'https://accounts.x.ai/device',
+    code: 'DEMO-1234',
+    acceptsCode: false,
+  }
+  const submissions: unknown[] = []
+  await page.route('**/api/accounts/providers/acp', route => route.fulfill({ json: { kind: 'available', providers } }))
+  await page.route('**/api/accounts', (route) => {
+    if (route.request().method() === 'POST') {
+      submissions.push(route.request().postDataJSON())
+      return route.fulfill({ json: { kind: 'signIn', signIn: challenge } })
+    }
+
+    return route.fulfill({ json: { accounts: [], signIn: submissions.length ? challenge : null } })
+  })
+  await signIn(page)
+  await page.getByRole('button', { name: 'Add account', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('radio', { name: /^ACP/ }).click()
+  await dialog.getByRole('radio', { name: /xAI Grok Build/ }).check()
+  await expect(dialog.getByLabel('API key', { exact: true })).toHaveCount(0)
+  const connect = dialog.getByRole('button', { name: 'Sign in to Grok' })
+  await expect(connect).toBeDisabled()
+  await dialog.getByLabel('Instance name').fill('Personal')
+  await connect.click()
+  await expect(dialog.getByText('Confirm this code on xAI')).toBeVisible()
+  await expect(dialog.getByLabel('Verification code', { exact: true })).toHaveText(challenge.code)
+  await expect(dialog.getByRole('link')).toHaveAttribute('href', challenge.url)
+  expect(submissions).toEqual([{
+    provider: 'acp',
+    name: 'Personal',
+    modelProvider,
+    apiKey: null,
+  }])
+})
+
 test('ACP preparation needs an explicit catalog choice and changing profile clears its key', async ({ page }) => {
   await useRelayForHttpMocks(page)
   const digest = 'a'.repeat(64)
@@ -103,6 +147,7 @@ isolatedWorkspaceTest('ACP connects a local profile and pins the chosen instance
   expect(catalog.providers.map(({ id }: { id: string }) => id)).toEqual([
     'vibe-3.2.9',
     'qualification-only-kiro-3.14.0',
+    'grok-1.0.122',
   ])
   const { dataDir } = workspace.service.config
   const program = path.join(dataDir, 'local-acp-fixture')

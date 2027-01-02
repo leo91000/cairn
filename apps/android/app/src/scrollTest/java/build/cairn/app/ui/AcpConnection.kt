@@ -14,7 +14,9 @@ import okhttp3.mockwebserver.*
 import org.junit.Assert.*
 
 /** Both Android test environments exercise the production account API and sheet. */
-internal fun ComposeContentTestRule.connectAcp() {
+internal fun ComposeContentTestRule.connectAcp(subscription: Boolean = false) {
+    val challenge =
+        """{"accountId":"fixture","provider":"acp","state":"pending","phase":"authorizing","url":"https://accounts.x.ai/device","code":"DEMO-1234"}"""
     val sent = CopyOnWriteArrayList<JsonObject>()
     val vibe = "Mistral Vibe 1.0 · Apache-2.0 · Python"
     val sameBinary = "Local · Team 1 · SHA-256 ${"a".repeat(64)}"
@@ -32,6 +34,7 @@ internal fun ComposeContentTestRule.connectAcp() {
                                 """{"kind":"available","providers":[
                                     {"id":"vibe-v1","name":"$vibe"},
                                     {"id":"qualification-only-kiro","name":"Kiro"},
+                                    {"id":"$GROK_BUILD","name":"Grok Build"},
                                     {"id":"local-aaa","name":"$first"},
                                     {"id":"local-bbb","name":"$second"}
                                 ]}"""
@@ -39,7 +42,9 @@ internal fun ComposeContentTestRule.connectAcp() {
                                 assertEquals("fixture", request.getHeader("X-CSRF-Token"))
                                 sent +=
                                     wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
-                                """{"kind":"connected","account":{"id":"fixture","provider":"acp","name":"Studio","modelProvider":"local-bbb","state":"ready"}}"""
+                                if (subscription) """{"kind":"signIn","signIn":$challenge}"""
+                                else
+                                    """{"kind":"connected","account":{"id":"fixture","provider":"acp","name":"Studio","modelProvider":"local-bbb","state":"ready"}}"""
                             }
                             "GET /api/installations/fixture/api/overview" -> "{}"
                             else -> emptyCollectionBody(request.requestUrl?.encodedPath)
@@ -56,6 +61,7 @@ internal fun ComposeContentTestRule.connectAcp() {
             )
         FixtureUi(this).use { fixture ->
             var closed by mutableStateOf(false)
+            var submitted by mutableStateOf(false)
             fixture.setContent(vm) {
                 val state by vm.state.collectAsStateWithLifecycle()
                 LaunchedEffect(Unit) {
@@ -67,9 +73,13 @@ internal fun ComposeContentTestRule.connectAcp() {
                         AccountSignInSheet(
                             vm,
                             state,
-                            null,
+                            if (submitted && subscription)
+                                wireJson.decodeFromString<build.cairn.contracts.AccountSignIn>(
+                                    challenge
+                                )
+                            else null,
                             "acp",
-                            changed = {},
+                            changed = { submitted = true },
                             close = { closed = true },
                         )
                 }
@@ -87,6 +97,22 @@ internal fun ComposeContentTestRule.connectAcp() {
             key.performScrollTo().performTextInput("synthetic-vibe-key")
             submit.assertIsEnabled()
             onNodeWithTag("acp-search").performScrollTo().performTextClearance()
+            onNodeWithText("Grok Build").performScrollTo().performClick()
+            onNodeWithText("Se connecter à Grok").assertIsEnabled()
+            key.assertDoesNotExist()
+            if (subscription) {
+                onNodeWithText("Se connecter à Grok").performScrollTo().performClick()
+                waitUntil(15000) {
+                    onAllNodesWithText("DEMO-1234").fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText("Confirmez ce code sur le site de xAI").assertExists()
+                val input = sent.single()
+                assertEquals(ACP, input["provider"]?.jsonPrimitive?.content)
+                assertEquals(GROK_BUILD, input["modelProvider"]?.jsonPrimitive?.content)
+                assertEquals("Studio", input["name"]?.jsonPrimitive?.content)
+                assertNull(input["apiKey"]?.jsonPrimitive?.contentOrNull)
+                return
+            }
             onNodeWithText(first).performScrollTo().performClick()
             submit.assertIsNotEnabled()
             assertTrue(sent.isEmpty())

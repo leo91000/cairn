@@ -838,7 +838,7 @@ fn validate_steer(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result
         } else {
             &message.model
         };
-        crate::coding_agent::catalog::validate_model(db, model)?;
+        crate::coding_agent::catalog::validate_model(db, model, &agent)?;
         if !message.reasoning.is_empty()
             || !message.speed.is_empty()
             || steering_requested(db, message)?

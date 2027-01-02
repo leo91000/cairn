@@ -457,7 +457,11 @@ async fn model_catalogs_and_unsupported_account_capabilities_share_all_three_tra
                         .iter()
                         .map(|p| p["id"].as_str().unwrap())
                         .collect::<Vec<_>>(),
-                    ["vibe-3.2.9", "qualification-only-kiro-3.14.0"]
+                    [
+                        "vibe-3.2.9",
+                        "qualification-only-kiro-3.14.0",
+                        "grok-1.0.122"
+                    ]
                 );
                 assert!(
                     expected["providers"][0]["name"]
@@ -479,6 +483,18 @@ async fn model_catalogs_and_unsupported_account_capabilities_share_all_three_tra
                         .await;
                     assert_eq!(result(&response)["kind"], "humanRequired");
                     assert!(!response.to_string().contains("private-synthetic-acp"));
+                    let (_, sign_in) = rpc
+                        .call(
+                            "connect_coding_agent_account",
+                            json!({
+                                "provider": "acp",
+                                "name": "Personal",
+                                "modelProvider": "grok-1.0.122",
+                            }),
+                        )
+                        .await;
+                    assert_eq!(result(&sign_in)["kind"], "humanRequired");
+                    assert!(s.accounts.sign_in().await.is_none());
                 }
                 assert!(!s.config.data_dir.join("acp-archives").exists());
             } else if provider != "opencode" {

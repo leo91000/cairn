@@ -40,7 +40,7 @@ pub async fn run(
 
 fn validate_turn(plan: &Value) -> Result<()> {
     if plan["provider"] != "acp"
-        || plan["backend"] != "firecracker"
+        || !catalog::supports_backend(&plan["acpProfile"], &plan["backend"])
         || plan["sandbox"] != "yolo"
         || plan["planning"] == true
         || super::compacting(plan)
@@ -50,7 +50,7 @@ fn validate_turn(plan: &Value) -> Result<()> {
         || !text(plan, "reasoning").is_empty()
     {
         return Err(Error::bad(
-            "ACP requires an ordinary YOLO turn in a microVM without speed or reasoning overrides.",
+            "ACP requires an ordinary YOLO turn on a compatible node without speed or reasoning overrides.",
         ));
     }
     if !plan["acpMcp"].is_array() {
@@ -289,7 +289,7 @@ pub(super) fn auth_error() -> Error {
     Error::coded(
         409,
         "acp_auth",
-        "ACP authentication failed. Check this instance's API key in Connections.",
+        "ACP authentication failed. Reconnect this instance in Connections.",
     )
 }
 
@@ -618,7 +618,7 @@ pub(super) async fn interrupted<T>(
     {
         error.message.as_str()
     } else if error.is_some_and(|e| e.code.as_deref() == Some("acp_auth")) {
-        "ACP authentication failed. Check this instance's API key in Connections. Send a new message to continue."
+        "ACP authentication failed. Reconnect this instance in Connections. Send a new message to continue."
     } else {
         "Cairn could not confirm what happened in the interrupted ACP turn. Send a new message to continue."
     };

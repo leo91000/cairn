@@ -36,6 +36,17 @@ class AgentEditingTest {
         val allowed = account.copy(access = account.access.copy(nodes = listOf(vm.id, native.id)))
         assertEquals(listOf(vm), allowed.acpTargets(choices))
         assertTrue(allowed.acpTargets(listOf(gpu)).isEmpty())
+        val grok =
+            allowed.copy(
+                name = "Studio",
+                model = "personal/grok-build@default",
+                access = allowed.access.copy(backend = NATIVE_BACKEND),
+            )
+        assertEquals(listOf(native), grok.acpTargets(choices))
+        assertTrue(agentErrors(AgentDraft(grok)).isEmpty())
+        assertTrue(
+            AgentSection.Nodes in agentErrors(AgentDraft(grok.copy(model = "personal/grok-build")))
+        )
     }
 
     @Test

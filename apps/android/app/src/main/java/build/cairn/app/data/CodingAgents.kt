@@ -17,6 +17,10 @@ data class CodingAgent(
 )
 
 const val ACP = "acp"
+const val GROK_BUILD = "grok-1.0.122"
+
+val Agent.grokBuild: Boolean
+    get() = provider == ACP && model.endsWith("/grok-build@default")
 
 /** ACP model IDs are scoped to one immutable account, including on a resumed turn. */
 fun acpInstance(model: String): String? =
@@ -53,7 +57,7 @@ val codingAgents =
         CodingAgent(
             ACP,
             "Catalogue ACP",
-            "Instance par clé API",
+            "Compte Grok ou clé API",
             "ACP",
             apiKeys = true,
             requiresModel = true,
@@ -70,6 +74,8 @@ const val GOOGLE_ACCOUNT = "google"
 fun signsIn(account: Account): Boolean =
     codingAgent(account.provider).let {
         !it.apiKeys ||
+            (account.provider == ACP &&
+                (account.modelProvider == GROK_BUILD || account.modelProvider == null)) ||
             (it.accountSignIn && (account.modelProvider ?: GOOGLE_ACCOUNT) == GOOGLE_ACCOUNT)
     }
 

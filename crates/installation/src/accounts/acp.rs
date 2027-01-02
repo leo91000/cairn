@@ -8,14 +8,13 @@ use crate::{
     provider::Provider,
     service::Service,
     skills::private_dir,
-    validation::text,
 };
 use serde_json::{Value, json};
 use std::path::Path;
 
 pub(super) struct Acp;
 
-fn secret_id(id: &str) -> String {
+pub(super) fn secret_id(id: &str) -> String {
     format!("acp-account:{id}")
 }
 
@@ -30,6 +29,14 @@ async fn credentials(s: &Service, id: &str) -> Result<Value> {
 impl Driver for Acp {
     fn accepts_api_keys(&self) -> bool {
         true
+    }
+
+    fn signs_in(&self, account: Option<&Account>) -> bool {
+        account.is_some_and(|a| {
+            a.model_provider
+                .as_deref()
+                .is_none_or(|id| id == catalog::GROK)
+        })
     }
 
     async fn api_key_providers(&self, s: &Service) -> Result<Value> {
@@ -54,6 +61,11 @@ impl Driver for Acp {
         model_provider: &str,
         api_key: &str,
     ) -> Result<()> {
+        if model_provider == catalog::GROK
+            || account.model_provider.as_deref() == Some(catalog::GROK)
+        {
+            return Err(Error::bad("Grok Build requires account sign-in."));
+        }
         if api_key.is_empty()
             || api_key.len() > 8192
             || !api_key.bytes().all(|c| c.is_ascii_graphic())
@@ -91,26 +103,29 @@ impl Driver for Acp {
         .await
     }
 
-    async fn initialize(&self, _s: &Service) -> Result<()> {
-        Ok(())
+    async fn initialize(&self, s: &Service) -> Result<()> {
+        super::remove_directory(&s.config.data_dir.join("grok-refresh")).await
     }
 
     async fn managed(&self, _s: &Service) -> Result<bool> {
         Ok(true)
     }
 
-    async fn authorize(&self, _s: &Service, _home: &Path, _login: &Login) -> Result<()> {
-        Err(Error::bad("Connect ACP with an API key in Connections."))
+    async fn authorize(&self, s: &Service, home: &Path, login: &Login) -> Result<()> {
+        super::grok::authorize(s, home, login).await
     }
 
-    async fn adopt(&self, _s: &Service, _id: &str, _home: &Path) -> Result<()> {
-        Err(Error::bad("ACP requires an API key."))
+    async fn adopt(&self, s: &Service, id: &str, home: &Path) -> Result<()> {
+        super::grok::adopt(s, id, home).await
     }
 
     async fn refresh(&self, s: &Service, id: &str, _models: &[String]) -> Result<()> {
         let mut account = s.accounts.account(s, id).await?;
         catalog::authorized(s, account.model_provider.as_deref().unwrap_or_default()).await?;
-        credentials(s, id).await?;
+        let auth = credentials(s, id).await?;
+        if self.signs_in(Some(&account)) {
+            super::grok::access(s, &account, auth).await?;
+        }
         account.mark_ready();
         s.store.save_coding_account(&account).await
     }
@@ -168,11 +183,19 @@ impl Driver for Acp {
         if !profile.models.iter().any(|m| m == native) {
             return Err(catalog::invalid_selection());
         }
-        profile.credentials(credentials(s, id).await?).await
+        let auth = credentials(s, id).await?;
+        if profile.id == catalog::GROK {
+            return super::grok::access(s, &account, auth).await;
+        }
+        profile.credentials(auth).await
     }
 
     async fn redactions(&self, s: &Service, id: &str) -> Result<Vec<String>> {
-        Ok(vec![text(&credentials(s, id).await?, "key").into()])
+        let auth = credentials(s, id).await?;
+        if let Some(key) = auth["key"].as_str() {
+            return Ok(vec![key.into()]);
+        }
+        super::grok::redactions(&auth)
     }
 
     async fn forget(&self, s: &Service, id: &str) -> Result<()> {

@@ -792,7 +792,7 @@ onBeforeUnmount(() => removeEventListener('resize', place))
         </section>
         <section v-if="!disconnected || searching || query" class="contents" aria-label="Model">
           <p v-if="provider === 'acp'" class="text-2xs text-muted">
-            {{ variant === 'field' ? 'Choose an instance and model. ACP requires a Linux x86-64 Firecracker VM with YOLO access.' : 'Only models from this instance are available. Choose another instance in agent settings for new conversations.' }}
+            {{ variant === 'field' ? 'Choose an instance and model. Use a Linux x86-64 Firecracker VM with YOLO access. Grok Build also supports native machines.' : 'Only models from this instance are available. Choose another instance in agent settings for new conversations.' }}
             Follow-ups wait in the queue. These engines do not support Plan, side questions or compaction in Cairn.
           </p>
           <div v-if="!disconnected && (provider === 'opencode' || provider === 'antigravity')" class="flex min-w-0 items-center gap-1 text-2xs">

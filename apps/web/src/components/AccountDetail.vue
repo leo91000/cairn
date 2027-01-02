@@ -333,7 +333,7 @@ const note = computed(() => {
   >
     <div class="grid gap-4 p-6">
       <p v-if="account.provider === 'acp'">
-        This deletes the saved key. Conversations pinned to this instance can no longer run. To stop new runs temporarily, pause the account instead.
+        This deletes the saved credentials. Conversations pinned to this instance can no longer run. To stop new runs temporarily, pause the account instead.
       </p>
       <p v-else>
         Its saved credentials are deleted from this server. Runs that use {{ provider.label }} will use your other accounts.
