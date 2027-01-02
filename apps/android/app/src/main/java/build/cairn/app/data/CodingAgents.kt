@@ -20,7 +20,7 @@ const val ACP = "acp"
 const val GROK_BUILD = "grok-1.0.122"
 
 val Agent.grokBuild: Boolean
-    get() = provider == ACP && model.endsWith("/grok-build@default")
+    get() = provider == ACP && model.endsWith("/grok-build[default]")
 
 /** ACP model IDs are scoped to one immutable account, including on a resumed turn. */
 fun acpInstance(model: String): String? =

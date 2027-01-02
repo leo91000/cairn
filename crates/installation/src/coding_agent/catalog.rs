@@ -72,8 +72,8 @@ const RELEASES: &[Release] = &[
 ];
 
 pub(crate) const GROK: &str = "grok-1.0.122";
-// The reserved @ suffix cannot collide with a model from a local manifest.
-pub(crate) const GROK_MODEL: &str = "grok-build@default";
+// The reserved bracketed suffix cannot collide with a model from a local manifest.
+pub(crate) const GROK_MODEL: &str = "grok-build[default]";
 const QUALIFICATION_ONLY: &str = "qualification-only-";
 const KIRO: &str = "kiro-3.14.0";
 const TARGET: &str = "Linux x86-64 Firecracker · YOLO · ACP v1 · queue, stop, session load and MCP";
@@ -647,12 +647,37 @@ mod tests {
     };
 
     #[test]
+    fn subscription_model_is_unambiguous_and_accepted_on_explicit_acp_messages_and_tasks() {
+        let model = format!("{}/{GROK_MODEL}", id());
+        assert!(!valid_name(GROK_MODEL));
+        assert!(valid_name("grok-build"));
+        assert_eq!(selection(&model).unwrap().1, GROK_MODEL);
+
+        let mut message: cairn_contracts::ChatMessageInput = serde_json::from_value(json!({
+            "id": id(),
+            "text": "Test",
+            "provider": "acp",
+            "model": model,
+        }))
+        .unwrap();
+        message.validate().unwrap();
+
+        let task: cairn_contracts::DelegateTaskInput = serde_json::from_value(json!({
+            "task": "Test",
+            "provider": "acp",
+            "model": model,
+        }))
+        .unwrap();
+        task.validate().unwrap();
+    }
+
+    #[test]
     fn native_placement_requires_the_frozen_grok_revision_and_supported_machine() {
         let mut run = json!({
             "snapshot": {
                 "agent": {
                     "provider": "acp",
-                    "model": format!("{}/grok-build@default", id()),
+                    "model": format!("{}/grok-build[default]", id()),
                     "access": { "backend": "native", "sandbox": "yolo" },
                 },
                 "nativeConfiguration": { "revision": GROK },
@@ -667,8 +692,6 @@ mod tests {
         node["capabilities"]["arch"] = "arm64".into();
         assert!(!compatible_node(&run, &node));
         node["capabilities"]["arch"] = "x86_64".into();
-        assert!(!valid_name(GROK_MODEL));
-        assert!(valid_name("grok-build"));
         for revision in ["local-grok", "vibe-3.2.9", ""] {
             run["snapshot"]["nativeConfiguration"]["revision"] = revision.into();
             assert!(!compatible_node(&run, &node));
@@ -891,7 +914,11 @@ mod tests {
         for r in RELEASES {
             let root = tempfile::tempdir().unwrap();
             let account = id();
-            let plan = json!({"model":format!("{account}/{}",r.models[0]),"acpProfile":r.id,"backend":"firecracker"});
+            let plan = json!({
+                "model": format!("{account}/{}", r.models[0]),
+                "acpProfile": r.id,
+                "backend": if r.id == GROK { "native" } else { "firecracker" },
+            });
             let credentials = if r.id == GROK {
                 json!({
                     "instance": account,

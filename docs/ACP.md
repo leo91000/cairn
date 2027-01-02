@@ -31,7 +31,7 @@ Both must be able to download the pinned executable from x.ai. Access and usage
 limits depend on the signed-in account. Cairn does not display remaining Grok
 usage or fall back to an xAI API key.
 
-Choose the instance's **grok-build@default** model for the CLI's default. Select
+Choose the instance's `grok-build[default]` model for the CLI's default. Select
 **Firecracker** or **Native** explicitly on a Linux x86-64 node with YOLO access.
 Native execution requires the usual node grants and trusts the host. A process
 running as the same user can read the temporary access credential during a turn.

@@ -317,7 +317,7 @@ const grantedInstances = computed(() => grants.value.grants.map(item => pluginIn
 
 const provider = computed(() => codingAgents[draft.value.provider] ?? codingAgents.codex)
 const acp = computed(() => draft.value.provider === 'acp')
-const grok = computed(() => acp.value && draft.value.model.endsWith('/grok-build@default'))
+const grok = computed(() => acp.value && draft.value.model.endsWith('/grok-build[default]'))
 const acpBackendAllowed = computed(() => backend.value === 'firecracker' || (grok.value && backend.value === 'native'))
 const acpTargets = computed(() => nodesFor(nodes.value, grok.value && backend.value === 'native' ? 'native' : 'firecracker')
   .filter(node => (access.value.nodes === null || access.value.nodes.includes(node.id))

@@ -308,7 +308,7 @@ mod tests {
             account_id: id.clone(),
             provider,
             run_id: crate::config::id(),
-            model: format!("{id}/grok-build@default"),
+            model: format!("{id}/grok-build[default]"),
             home: root.path().to_owned(),
         };
         let saved = lease.clone();

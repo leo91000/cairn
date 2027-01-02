@@ -39,7 +39,7 @@ class AgentEditingTest {
         val grok =
             allowed.copy(
                 name = "Studio",
-                model = "personal/grok-build@default",
+                model = "personal/grok-build[default]",
                 access = allowed.access.copy(backend = NATIVE_BACKEND),
             )
         assertEquals(listOf(native), grok.acpTargets(choices))
